@@ -41,19 +41,20 @@ class GroupedQueryAttention(nn.Module):
         # self.register_buffer('mask', torch.tril(torch.ones(max_seq_len, max_seq_len)))  # 下三角
         self.register_buffer('mask', torch.triu(torch.ones(max_seq_len, max_seq_len), diagonal=1))  # 上三角
     
-    # def _repeat_kv(self, x: torch.Tensor) -> torch.Tensor:
+    # def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     #     """
-    #     将 K/V 的头数从 num_kv_heads 扩展到 num_heads
-    #     输入形状: (B, H_kv, T_total, d_k) -> 输出形状: (B, H, T_total, d_k)
+    #     将形状 [B, H_kv, S, D] 的 KV 头复制 n_rep 次，
+    #     输出为 [B, H_kv * n_rep, S, D]，以匹配 Query 头的数量。
+    #     当 n_rep == 1 时（即 MHA），直接返回原张量。
     #     """
-    #     if self.num_groups == 1:
-    #         return x
-    #     B, H_kv, T, d_k = x.shape
-    #     # 面试加分写法：使用 expand + reshape 比 torch.repeat_interleave(x, dim=1) 更省显存开销
+    #     B, H_kv, T, d_k = hidden_states.shape
+    #     if n_rep == 1:
+    #         return hidden_states
+    #     hidden_states = hidden_states.unsqueeze(2)
     #     return (
-    #         x[:, :, None, :, :]
-    #         .expand(B, H_kv, self.num_groups, T, d_k)
-    #         .reshape(B, H_kv * self.num_groups, T, d_k)
+    #         hidden_states.unsqueeze(2)  # x[:, :, 1, :, :]
+    #         .expand(-1, -1, n_rep, -1, -1)    # -1 表示保持原维度
+    #         .reshape(B, H_kv * n_rep, T, d_k)
     #     )
 
     def forward(self, x, past_key_value= None):
@@ -73,10 +74,8 @@ class GroupedQueryAttention(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
         
-        # # =========应用RoPE旋转位置编码（只作用 Q/K）
-        # q = apply_rotary_emb(q, freqs_cos, freqs_sin)
-        # k = apply_rotary_emb(k, freqs_cos, freqs_sin)
-
+        # =========施加 RoPE 旋转位置编码（只作用 Q/K）
+        
         # =========使用KV缓存
         # GQA 让 KV Cache 缩小到 H_kv/H，提升吞吐量
         if past_key_value is not None:
@@ -84,8 +83,8 @@ class GroupedQueryAttention(nn.Module):
             k = torch.cat([past_k, k], dim=2)  # 在序列维度 T 上拼接: (B, H_kv, T_past + T_q, d_k)
             v = torch.cat([past_v, v], dim=2)
 
-        # 3. 对 K 和 V 进行分组扩展 (H_kv -> H_q)
-        # [B, H_kv, T, d_k] -> [B, H_q, T, d_k]  (H_q = H_kv * G)
+        # =========GQA：扩展 KV 到 Q 的头数 (H_kv -> H_q)
+        # [B, H_kv, T, d_k] → [B, n_heads, T, d_k]
         k = torch.repeat_interleave(k, repeats=self.repetitions, dim=1)
         v = torch.repeat_interleave(v, repeats=self.repetitions, dim=1)
 
@@ -93,20 +92,18 @@ class GroupedQueryAttention(nn.Module):
         # (B, H_q, T, d_k) @ (B, H_q, d_k, T) -> (B, H_q, T, T)
         scores = (q @ k.transpose(-2, -1)) / (self.d_k ** 0.5) 
         
-        # 【改动 4】动态构建 Causal Mask（兼顾 Prefill 和 Decode 以及 Chunked Prefill）
+        # 因果掩码处理
+        # 仅在 Prefill 阶段且输入长度大于 1 时需要添加因果下三角 Mask
         if T > 1:
             scores.masked_fill_(self.mask.bool()[:T, :T], -torch.inf)
         
-        # 4.分数归一化（Softmax）
         attn = F.softmax(scores, dim=-1)
-        
-        # 5 加权求和
-        # (B, H_q, T, T) @ (B, H_q, T, d_k) -> (B, H_q, T, d_k)
         context = attn @ v
+        # (B, H_q, T, T) @ (B, H_q, T, d_k) -> (B, H_q, T, d_k)
 
         # 合并 heads
         context = context.transpose(1, 2).contiguous().view(B, T, -1)
-        output =  self.wo(context)
+        output = self.wo(context)
         
         return output, (k, v)  # 返回 KV Cache 以便下次调用
 

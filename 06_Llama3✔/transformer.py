@@ -6,7 +6,7 @@ torch.manual_seed(42)
 from typing import Optional
 from .norm import RMSNorm
 from .rope import _precompute_freqs_cis
-from .attention import GroupedQueryAttention
+from .attention_with_rope_kvcache import GroupedQueryAttention
 from .ffn import LlamaMLP
 
 """

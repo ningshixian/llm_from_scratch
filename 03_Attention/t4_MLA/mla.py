@@ -1,61 +1,82 @@
+from dataclasses import dataclass
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import math
 
-"""
-MHA 保存每个 KV Head 的历史状态，GQA/MQA 通过共享 KV Head 减少重复；MLA 进一步改变历史状态的表示，把可压缩内容写入低维 latent，并单独保留位置相关分量。
+"""MLA（Multi-head Latent Attention） 
+对 Key 和 Value 进行了低秩投影压缩，从而将推理期间的 KV Cache 显着降低为单个低维向量，
+不含 RoPE 的极简 MLA 实现
 """
 
+@dataclass
+class ModelArgs:
+    d_model: int = 512
+    n_heads: int = 8
+    # n_kv_heads: int =  2
+    d_latent: int = 128          # 压缩后的低秩维度 (c_kv)
+    d_nope: int = 64             # 每个头的内容向量维度 (可等于 d_model // n_heads)
+    d_rope: int = 32             # 专门用于 RoPE 的独立特征维度 (通常较小，如 32 或 64)
+    max_seq_len: int = 2048
 
-class MultiHeadsLatentAttention(nn.Module):
-    def __init__(self, dim, n_heads, d_latenT, context_length):
+
+class MultiHeadLatentAttention(nn.Module):
+    """
+    不含 RoPE 的极简 MLA 实现
+    核心：KV 缓存只存维度为 kv_lora_rank 的隐变量向量 c_kv
+    """
+    def __init__(self, args: ModelArgs):
         super().__init__()
-        
-        self.d_model = dim
-        self.n_heads = n_heads
-        self.head_dim = dim // n_heads  # 简化的 head_dim
-        self.d_latent = d_latent        # 压缩后的低秩维度 (c_kv)
+        self.d_model = args.d_model
+        self.n_heads = args.n_heads
+        # self.num_kv_heads = num_kv_heads          # Key/Value 头数，记为 H_kv
+        self.d_k = args.d_model // args.n_heads     # 简化的 head_dim
+        self.d_latent = args.d_latent               # 压缩后的低秩维度 (c_kv)
 
-        # --- 1. KV 压缩部分 ---
-        # 降维投影：将输入投影到低秩潜空间
-        self.W_DKV = nn.Linear(dim, d_latenT, bias=False)
+        # ----------------- Query 压缩与投射 -----------------
+        self.W_DQ = nn.Linear(args.d_model, args.d_latent, bias=False)
+        self.W_UQ = nn.Linear(args.d_latent, args.d_model, bias=False)
+        self.q_norm = nn.RMSNorm(args.d_latent)
         
-        # 升维投影：从潜空间还原 Q, K, V
-        self.W_UK = nn.Linear(d_latenT, dim, bias=False) 
-        self.W_UV = nn.Linear(d_latenT, dim, bias=False)
-        self.W_UQ = nn.Linear(dim, dim, bias=False)
-
-        self.wo = nn.Linear(dim, dim, bias=False)
+        # ----------------- KV 压缩与投射 -----------------
+        self.W_DKV = nn.Linear(args.d_model, args.d_latent, bias=False)
+        self.W_UK = nn.Linear(args.d_latent, args.d_model, bias=False) 
+        self.W_UV = nn.Linear(args.d_latent, args.d_model, bias=False)
+        self.kv_norm = nn.RMSNorm(args.d_latent)
+        
+        self.wo = nn.Linear(args.d_model, args.d_model, bias=False)
         self.dropout = nn.Dropout(0.1)
 
         # # 注册为模型的缓冲区，用于存储因果掩码
         # self.register_buffer('mask', torch.tril(torch.ones(max_seq_len, max_seq_len)))  # 下三角
         # self.register_buffer('mask', torch.triu(torch.ones(max_seq_len, max_seq_len), diagonal=1))  # 上三角
 
-    def forward(self, x):
+    def forward(self, x, start_pos: int = 0, kv_cache=None):
         B, T, D = x.shape  # T: Prefill 阶段为 prompt 长度，Decode 阶段为 1
         
-        # [步骤 A] KV 压缩投影
-        # 这里的 c_kv 是唯一需要存入 KV Cache 的向量，极大地减少了存储量
-        c_kv = self.W_DKV(x) # (B, T, d_latent)
-
-        # [步骤 B] 还原 K, V 向量并分头
-        q = self.W_UQ(x).view(B, T, self.n_heads, self.head_dim)
-        k = self.W_UK(c_kv).view(B, T, self.n_heads, self.head_dim)
-        v = self.W_UV(c_kv).view(B, T, self.n_heads, self.head_dim)
-
-        # [步骤 C] KV Cache 拼接
-        # 这里的 KV Cache 只需要存储 c_kv，而不是完整的 K, V 向量，节省了大量内存
-        # 例如：原始 MHA 的 KV Cache 维度为 (B, H, T_total, head_dim
-        # MLA 的 KV Cache 维度为 (B, T_total, d_latent)
-
-        # [步骤 D] 缩放点积注意力
-        # 注意：这里的 head_dim 变成了原维度 + RoPE 维度
-        scores = (q @ k.transpose(-2, -1)) / (self.head_dim ** 0.5)  # (B, H, T, T)
+        # ================= 1. Query 计算 =================
+        # 内容 Query (不带 RoPE)
+        c_q = self.q_norm(self.W_DQ(x))
+        q = self.W_UQ(c_q).view(B, T, self.n_heads, self.d_k).transpose(1, 2)
         
-        # 4. 应用因果掩码 (将未来位置的分数设为负无穷)
-        scores.masked_fill_(self.mask.bool()[:T, :T], -torch.inf)
+        # ================= 2. KV 计算 =================
+        # KV 隐变量
+        c_kv = self.kv_norm(self.W_DKV(x))  # (B, T, d_latent)
+        # 通过上投影矩阵将低秩 c_kv 解压为全量 K 和 V
+        k = self.W_UK(c_kv).view(B, T, self.n_heads, self.d_k).transpose(1, 2)
+        v = self.W_UV(c_kv).view(B, T, self.n_heads, self.d_k).transpose(1, 2)
+        
+        # ================= 3. 更新 KV Cache =================
+        # (只缓存低维度的 c_kv，大幅节省显存)
+        if kv_cache is not None:
+            c_kv = torch.cat([kv_cache, c_kv], dim=1)  # [B, T, d_latent]
+
+        # # ================= Scaled Dot-Product Attention =================
+        scores = (q @ k.transpose(-2, -1)) / (self.d_k ** 0.5)  # (B, H, T, T)
+        
+        # # =========应用因果掩码 (将未来位置的分数设为负无穷)
+        # scores.masked_fill_(self.mask.bool()[:T, :T], -torch.inf)
         
         attn = F.softmax(scores, dim=-1)
         attn = self.dropout(attn)
@@ -64,21 +85,27 @@ class MultiHeadsLatentAttention(nn.Module):
         # (B, H_q, T, T) @ (B, H_q, T, d_k) -> (B, H_q, T, d_k)
         context = attn @ v
         
-        # [步骤 E] 计算上下文向量
-        # 注意：Value 向量是不带 RoPE 信息的
+        # 合并 heads
         context = context.transpose(1, 2).contiguous().view(B, T, -1)
         context_vec = self.wo(context)  # optional projection
         
-        return context_vec
+        return context_vec, c_kv
 
 
-# --- 学习用测试代码 ---
 if __name__ == "__main__":
-    max_len = 1024
-    cfg = {"dim": 64, "n_heads": 8, "d_latent": 16, "context_length": max_len}
-    model = MultiHeadsLatentAttention(**cfg)
-    sample_input = torch.randn(1, 10, 64)
-    output = model(sample_input)
-    print(f"Input Shape: {sample_input.shape}")
-    print(f"Output Shape: {output.shape}")
-    print(f"MLA 成功运行！KV Cache 存储维度从 {2 * cfg['dim']} 降至 {cfg['d_latent'] + cfg['d_rope']}")
+    args = ModelArgs(d_model=512, n_heads=8, d_latent=128, max_seq_len=2048)
+    mla = MultiHeadLatentAttention(args)
+
+    # 1. Prefill 阶段 (输入长度为 6 的 Prompt)
+    x_prefill = torch.randn(2, 6, args.d_model)
+    out_prefill, cache = mla(x_prefill, start_pos=0)
+    print("Prefill 输出形状:", out_prefill.shape)
+    print("c_kv cache 形状:", cache[0].shape)      # [2, 6, 128]
+    print("k_rope cache 形状:", cache[1].shape)    # [2, 8, 6, 64]
+
+    # 2. Decode 阶段 (逐 Token 自回归生成)
+    x_token = torch.randn(2, 1, args.d_model)
+    out_token, cache = mla(x_token, start_pos=6, kv_cache=cache)
+    print("Decode 输出形状:", out_token.shape)
+    print("更新后 c_kv cache 形状:", cache[0].shape)   # [2, 7, 128]
+    print("更新后 k_rope cache 形状:", cache[1].shape) # [2, 8, 7, 64]

@@ -10,11 +10,11 @@ RMSNorm 选择更直接的做法：不再减均值，只用均方根控制特征
 """
 
 
-def batch_norm(x, gamma, beta, eps=1e-5):
-    batch_mean = x.mean(dim=0)
-    batch_var = x.var(dim=0, unbiased=False)
-    normalized = (x - batch_mean) / torch.sqrt(batch_var + eps)
-    return normalized * gamma + beta, batch_mean, batch_var
+# def batch_norm(x, gamma, beta, eps=1e-5):
+#     batch_mean = x.mean(dim=0)
+#     batch_var = x.var(dim=0, unbiased=False)
+#     normalized = (x - batch_mean) / torch.sqrt(batch_var + eps)
+#     return normalized * gamma + beta, batch_mean, batch_var
 
 
 def layer_norm_last_dim(x, gamma, beta, eps=1e-5):
@@ -31,6 +31,37 @@ def rms_norm_last_dim(x, weight, eps=1e-6):
     mean_square = x.pow(2).mean(dim=-1, keepdim=True)
     normalized = x * torch.rsqrt(mean_square + eps)
     return normalized * weight
+
+
+class LayerNorm(nn.Module):
+    def __init__(self, emb_dim):
+        super().__init__()
+        self.eps = 1e-5  # 防止分母为零的数值稳定项
+        self.scale = nn.Parameter(torch.ones(emb_dim))
+        self.shift = nn.Parameter(torch.zeros(emb_dim))
+
+    def forward(self, x):
+        mean = x.mean(dim=-1, keepdim=True)
+        var = x.var(dim=-1, keepdim=True, unbiased=False)
+        norm_x = (x - mean) / torch.sqrt(var + self.eps)
+        return self.scale * norm_x + self.shift
+
+
+class RMSNorm(nn.Module):
+    """
+    Root Mean Square Layer Normalization
+    相比标准 LayerNorm，RMSNorm 省去了减去均值的步骤，计算效率更高。
+    """
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps  # eps是为了防止除以0的情况
+        self.gamma = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x):
+        # 公式: x / sqrt(mean(x^2) + eps)
+        mean_square = x.pow(2).mean(dim=-1, keepdim=True)
+        rms = x * torch.rsqrt(mean_square + self.eps)
+        return self.gamma * rms
 
 
 x = torch.tensor([[1.0, 2.0, 3.0], [3.0, 4.0, 5.0]])

@@ -3,7 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import math
 
-"""LLaMA 前馈网络 (FFN) 完整实现"""
+"""FFN（Llama SwiGLU 版）"""
 
 class LlamaMLP(nn.Module):
     """
@@ -33,7 +33,7 @@ if __name__ == "__main__":
     batch_size, seq_len, dim = 4, 16, 128
     
     # 初始化 FFN 模块
-    ffn = FeedForward(
+    ffn = LlamaMLP(
         dim=dim,
         hidden_dim=4 * dim,
         multiple_of=256,

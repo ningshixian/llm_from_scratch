@@ -56,7 +56,7 @@ class MultiHeadAttention(nn.Module):
             else:
                 self.cache_k = torch.cat([self.cache_k, k], dim=1)
                 self.cache_v = torch.cat([self.cache_v, v], dim=1)
-            k, v = self.cache_k, self.cache_v
+                k, v = self.cache_k, self.cache_v
         ####################################################
 
         # 2 转置: (bsz, num_tokens, num_heads, head_dim) -> (bsz, num_heads, num_tokens, head_dim)

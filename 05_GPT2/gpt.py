@@ -141,6 +141,9 @@ class GPTModel(nn.Module):
 
         self.final_norm = LayerNorm(cfg["emb_dim"])
         self.out_head = nn.Linear(cfg["emb_dim"], cfg["vocab_size"], bias=False)
+        
+        # embedding 与 LM Head 共享权重
+        self.out_head.weight = self.tok_emb.weight
 
     def forward(self, in_idx):
         batch_size, seq_len = in_idx.shape
@@ -173,6 +176,21 @@ def generate_greedy(model, idx, max_new_tokens, context_size):
         idx = torch.cat((idx, idx_next), dim=1)  # (batch, n_tokens+1)
 
     return idx
+
+
+def summarize_parameter_layout(vocab_size: int, hidden_size: int, tied: bool) -> dict:
+    """返回 embedding、LM Head、总计与节省的词表参数数量。"""
+    if vocab_size <= 0 or hidden_size <= 0:
+        raise ValueError("vocab_size 和 hidden_size 必须为正数")
+
+    embedding_params = vocab_size * hidden_size
+    lm_head_params = 0 if tied else embedding_params
+    return {
+        'embedding_params': embedding_params,
+        'lm_head_params': lm_head_params,
+        'total_params': embedding_params + lm_head_params,
+        'saved_params': embedding_params if tied else 0,
+    }
 
 
 def main():
@@ -217,3 +235,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    print(summarize_parameter_layout(vocab_size=50257, hidden_size=768, tied=True))
