@@ -59,7 +59,7 @@ def compute_sft_loss_terms(
 
     if attention_mask is not None:
         shift_attention_mask = attention_mask[..., 1:].contiguous()
-        shift_labels = shift_labels.masked_fill(shift_attention_mask == 0, -100)
+        shift_labels = shift_labels.masked_fill(shift_attention_mask == 0, -100)  # 忽略 pad token 的监督（冗余）
 
     valid_token_count = (shift_labels != -100).sum()
     if valid_token_count.item() == 0:
@@ -97,6 +97,10 @@ assert labels.tolist() == [-100, -100, -100, 40, 50, 60, 70, 2, -100], "Labels �
 logits = torch.randn(1, max_len, 100)
 for position, target in [(2, 40), (3, 50), (4, 60), (5, 70), (6, 2)]:
     logits[0, position, target] = 50.0
+print("Logits shape:", logits.shape)    # [1, 9, 100])
+print("Labels shape:", labels.shape)
+print("Attention mask:", attention_mask.shape)
+
 loss = compute_sft_loss(logits, labels.unsqueeze(0), attention_mask.unsqueeze(0))
 print(loss.item() )
 

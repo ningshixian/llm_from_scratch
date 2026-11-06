@@ -59,7 +59,7 @@ def compute_sft_loss(logits, labels, attention_mask=None):
     aligned_targets = labels[..., 1:].contiguous()
     if attention_mask is not None:
         target_mask = attention_mask[..., 1:].contiguous()
-        aligned_targets = aligned_targets.masked_fill(target_mask == 0, -100)
+        aligned_targets = aligned_targets.masked_fill(target_mask == 0, -100)   # 忽略 pad token 的监督（冗余）
     if not torch.any(aligned_targets != -100):
         raise ValueError("当前 batch 没有有效监督 token")
 
