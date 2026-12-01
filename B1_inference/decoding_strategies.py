@@ -12,37 +12,39 @@ import torch.nn.functional as F
 
 
 # 1. Greedy decoding：每步选择概率最大的 token
-def greedy(logits):
+def apply_greedy(logits):
     return logits.argmax(dim=-1, keepdim=True)  # (B, V) -> (B, 1)
 
 
 # 2. Temperature sampling：p_i = softmax(logit_i / temperature)
-def temperature_sample(logits, temperature=1.0):
+def apply_temperature(logits: torch.Tensor, temperature: float) -> torch.Tensor:
+    """在概率归一化前缩放词表分数。"""
     assert temperature > 0
-    probs = F.softmax(logits / temperature, dim=-1)  # softmax 沿词表维 V
-    return torch.multinomial(probs, num_samples=1)   # (B, 1)
-
+    scaled_logits = logits / temperature
+    return scaled_logits
 
 # 3. Top-k：只保留 logit 最大的 k 个 token，再归一化采样
-def top_k_sample(logits, k, temperature=1.0):
+def apply_top_k(logits, k, temperature=1.0):
     assert temperature > 0 and 1 <= k <= logits.size(-1)
     logits = logits / temperature
-    threshold = logits.topk(k, dim=-1).values[..., -1, None]  # (B, 1)
-    logits = logits.masked_fill(logits < threshold, float("-inf"))
-    return torch.multinomial(F.softmax(logits, dim=-1), 1)
+    kth_values = logits.topk(k, dim=-1).values[..., -1]  # (B, 1)
+    filtered_logits = torch.where(logits < kth_values, torch.full_like(logits, float("-inf")), logits)
+    return filtered_logits
 
 
 # 4. Top-p / nucleus：保留累计概率刚好覆盖 p 的最小 token 集合
-def top_p_sample(logits, p=0.9, temperature=1.0):
-    assert 0 < p <= 1 and temperature > 0
-    sorted_logits, sorted_idx = (logits / temperature).sort(descending=True)
-    sorted_probs = F.softmax(sorted_logits, dim=-1)
-    remove = sorted_probs.cumsum(dim=-1) > p
-    remove[..., 1:] = remove[..., :-1].clone()  # 右移：保留首个使累计概率超过 p 的 token
-    remove[..., 0] = False                      # 至少保留一个 token
-    sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
-    sampled_pos = torch.multinomial(F.softmax(sorted_logits, dim=-1), 1)
-    return sorted_idx.gather(-1, sampled_pos)   # 排序后下标 -> 原词表 token id
+def apply_top_p(logits: torch.Tensor, top_p: float) -> torch.Tensor:
+    """保留累计概率首次达到阈值的最小候选集合。"""
+    assert 0 < top_p <= 1
+    sorted_logits, sorted_indices = torch.sort(logits, descending=True)
+    cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+    remove_mask = cumulative_probs > top_p
+    shifted_mask = remove_mask[..., :-1].clone()  # 右移：保留首个使累计概率超过 p 的 token
+    remove_mask[..., 1:] = shifted_mask
+    remove_mask[..., 0] = False
+    sorted_logits[remove_mask] = float("-inf")
+    restored_logits = torch.zeros_like(logits).scatter_(-1, sorted_indices, sorted_logits)
+    return restored_logits
 
 
 # 5. Repetition penalty（Hugging Face 常见规则）：正数除 penalty，负数乘 penalty

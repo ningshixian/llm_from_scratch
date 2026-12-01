@@ -14,11 +14,6 @@ def compute_group_advantages(rewards):
     # keepdim=True 方便和rewards做广播运算，unbiased=False 使用样本标准差的无偏估计
     return (rewards - mean) / (std + 1e-4)
 
-def kl_divergence_estimator(logp_theta, logp_ref):
-    # Per-token KL surrogate.
-    log_ratio = logp_ref - logp_theta
-    return torch.exp(log_ratio) - log_ratio - 1
-
 
 def grpo_loss(
     logp_theta: torch.Tensor,
@@ -27,32 +22,32 @@ def grpo_loss(
     rewards: torch.Tensor,		    # 序列级别的奖励 (Batch*G,)
     mask: torch.Tensor,   # 掩码 (Batch*G, Seq_Len)，1为有效token，0为padding
     group_size: int,
-    beta: float = 0.01,			# KL 散度的系数
+    beta: float = 0.0,			# KL 散度的系数
     clip_eps: float = 0.2		# PPO 裁剪系数
 ) -> torch.Tensor:
 
-    # 1) 组内 advantage: (B, G) -> (B*G, 1)
+    # 1) 计算候选级组内优势: (B, G) -> (B*G, 1)
     rewards = rewards.view(-1, group_size)    # (B, G)
-    A = compute_group_advantages(rewards)     # (B, G)
-    A = A.reshape(-1, 1)                      # (B*G, 1)
-    # A = A.flatten().unsqueeze(-1)           # (B*G, 1)
+    advantages = compute_group_advantages(rewards)     # (B, G)
+    token_advantages = advantages.reshape(-1, 1)  # 优势广播到 Token (B*G, 1)
 
-    # 2) PPO-style clipped objective
-    ratio = torch.exp(logp_theta - logp_old)  # (B*G, T)
+    # 2) 计算策略比率
+    ratio = torch.exp(logp_theta - logp_old.detach())  # (B*G, T)
     ratio_clip = torch.clamp(ratio, 1 - clip_eps, 1 + clip_eps)
 
-    surr1 = ratio * A
-    surr2 = ratio_clip * A
-    policy_loss = torch.minimum(surr1, surr2) # (Batch*G, Seq_Len)
+    # 3) 计算PPO-style clipped objective
+    surr1 = ratio * token_advantages
+    surr2 = ratio_clip * token_advantages
+    per_token_loss = torch.minimum(surr1, surr2) # (Batch*G, Seq_Len)
 
-    # 3) KL penalty
-    kl = kl_divergence_estimator(logp_theta, logp_ref)  # (B*G, Seq_Len)
+    # 4) 计算 Per-token KL 散度
+    ref_delta = logp_ref.detach() - logp_theta
+    per_token_kl = torch.exp(ref_delta) - ref_delta - 1.0  # (B*G, Seq_Len)
 
-    # 4) final token-level loss
-    token_loss = -policy_loss + beta * kl
-    token_loss = token_loss * mask			# 屏蔽 Padding Token
-    loss = token_loss.sum() / mask.sum()		# 只对有效 Token 求平均
-    return loss # 标量
+    # 5) final token-level loss
+    token_loss = -per_token_loss + beta * per_token_kl
+    loss = (token_loss * mask).sum() / mask.sum()		# 只对有效 Token 求平均
+    return loss.mean()
 
 
 if __name__ == "__main__":

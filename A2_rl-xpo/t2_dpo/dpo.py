@@ -2,17 +2,31 @@
 import torch
 import torch.nn.functional as F
 
-# ===============================================================================
-# 计算DPO损失
-# DPO的核心思想：增大策略模型对优质回答的概率，同时减小对低质量回答的概率
-# ===============================================================================
-def dpo_loss(policy_chosen_logps, policy_rejected_logps,
-                ref_chosen_logps, ref_rejected_logps, beta=0.1):
+"""
+DPO的核心思想：增大策略模型对优质回答的概率，同时减小对低质量回答的概率
+"""
+
+def compute_dpo_loss(
+      model_chosen_logprobs,
+      model_rejected_logprobs,
+      reference_chosen_logprobs,
+      reference_rejected_logprobs,
+      beta=0.1,
+    ):
     # 策略模型相对于参考模型对好/坏回答的提升
-    chosen_rewards = beta * (policy_chosen_logps - ref_chosen_logps)
-    rejected_rewards = beta * (policy_rejected_logps - ref_rejected_logps)
-    loss = -F.logsigmoid(chosen_rewards - rejected_rewards).mean()  # 对所有样本取平均
-    return loss
+    model_logratios = model_chosen_logprobs - model_rejected_logprobs
+    reference_logratios = reference_chosen_logprobs - reference_rejected_logprobs
+    logits = model_logratios - reference_logratios
+
+    # DPO (Eq. 7 of https://arxiv.org/pdf/2305.18290.pdf)
+    losses = -F.logsigmoid(beta * logits)
+
+    # Optional values to track progress during training
+    chosen_rewards = (model_chosen_logprobs - reference_chosen_logprobs).detach()
+    rejected_rewards = (model_rejected_logprobs - reference_rejected_logprobs).detach()
+
+    # .mean() to average over the samples in the batch
+    return losses.mean(), chosen_rewards.mean(), rejected_rewards.mean()
 
 
 # Demo

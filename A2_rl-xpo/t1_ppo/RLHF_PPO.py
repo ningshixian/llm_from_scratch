@@ -3,35 +3,44 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 """
-在 InstructGPT / RLHF 场景中，MDP 的状态是 Prompt + 历史上已生成的 Tokens，动作是自回归预测下一个 Token。
-相比传统连续/离散控制 PPO，核心架构演进与关键工程细节如下：
+================================================================================
+模块名称: RLHF-PPO 核心算法实现 (LLM-PPO Alignment Engine)
+================================================================================
 
-1. 四模型协同 (Colocated 4-Model Pipeline)：
-   - Actor (策略模型): 待微调的生成模型，在更新阶段持续优化。
-   - Reference Model (基座参考): 参数严格冻结的 SFT 模型，用于计算 KL 散度，防止策略退化。
-   - Reward Model (奖励模型): 参数冻结的判别/打分模型，针对完整生成的对话质量输出全局标量得分。
-   - Critic (价值模型): 与 Actor 架构同等规模但输出标量的估值网络，为生成的每个 Token 预测状态价值 V(s_t)。
+一、架构概览 (4-Model Setup):
+    - Actor (策略模型): 待微调的生成模型，在更新阶段持续优化。
+    - Reference Model (基座参考): 参数严格冻结的 SFT 模型，用于计算 KL 散度，防止策略退化。
+    - Reward Model (奖励模型): 参数冻结的判别/打分模型，针对完整生成的对话质量输出全局标量得分。
+    - Critic (价值模型): 与 Actor 架构同等规模但输出标量的估值网络，为生成的每个 Token 预测状态价值 V(s_t)。
 
-2. Token 级奖励重构
-   - Token 级别 KL 惩罚: 中间生成步仅接受 -β * (log π_actor - log π_ref)，约束每一步的生成漂移。
-   - 终点奖励注入: RM 的全局标量分数仅在有效回复的最后一个有效 Token (通常为首个 <eos> 处) 叠加，避免早期步骤产生虚假的先验信用分配。
+二、Token 级奖励重构 & Loss:
+    1. Token-level Reward Shaping:
+       R_t = - \beta * D_KL(\pi_\theta || \pi_{ref}) + \delta(t == T) * r_\psi(x, y)
+       采用单样本对数比率 (Log-Ratio) 估计逐步散度，终端处累加 RM 标量评分。
+    2. GAE 边界阻断:
+       \delta_t = R_t + \gamma * V(s_{t+1}) * M_{t+1} - V(s_t)
+       \hat{A}_t = \sum_{l=0}^\infty (\gamma \lambda)^l \delta_{t+l}
+       包含边界严格阻断逻辑，防止越过 <eos> 的伪价值倒灌。
+    3. PPO-Clip Policy Loss & Value Loss:
+       - Actor Loss 施加重要度采样比率剪裁 (clip_eps)，限制单步更新幅度。
+       - Critic Loss 施加价值剪裁 (vf_clip_eps)，提升价值估计稳定性。
 
-3. 掩码工程机制 (Masking Strategy)：
-   - 动态生成掩码 (Dynamic Gen Mask): 
-     因自回归提前终止机制，模型可能在 max_new_tokens 到达前输出 <eos>。
-     必须通过 cumsum 等算子追踪首个 <eos> 位置，保留 <eos> 自身（负责学习终止停机能力），将 <eos> 之后的所有填充步严格置 0。
-   - 注意力掩码修正 (Attention Mask Correction):
-     将动态生成的 Gen Mask 同步更新至全局 Attention Mask，防止 RM 和后续前向计算受到 Response 内部 Padding 噪声的注意污染。
-   - 梯度与损失归一化 (Valid Token-Weighted Loss):
-     剔除 Prompt 区域与终止后的无效 Padding，计算 Policy Loss 与 Value Loss 时仅以当前 Batch 内的有效 Token 总数 (sum(gen_mask)) 作为分母，避免长短句不一导致的梯度过度稀释。
+三、掩码边界处理
+为了解决 LLM 变长文本生成与强化学习时序决策的割裂，模块显式区分并协同三层掩码:
+    1. Padding Mask (M_pad, [B, L]): 
+       标记物理内存中的有效字符与批处理 PAD 占位符。
+    2. Attention Mask (M_attn, [B, 1, L, L]): 
+       模型内部将 M_pad 与单向下三角因果矩阵求交集，防止未来信息与 PAD 泄露。
+    3. Dynamic Generation Mask (自己来):
+       严格限定动作优化空间。通过 cumsum 动态扫描首次出现的 <eos> 位置：
+       Prompt 区域置 0，首个 <eos> 之后的所有 PAD 步置 0，仅保留有效的 Action Token。
 
-4. 优势估计与优化细节 (Advantage & Policy Update)：
-   - GAE 边界阻断:
-     反向累加 GAE 时，必须以下一步是否为有效 Token (next_non_terminal = gen_mask[:, t+1]) 进行截断，防止已结束样本越界自举下一时刻的非零价值。
-   - 掩码感知的优势归一化 (Masked Advantage Normalization):
-     优势值仅在 gen_mask == 1 的有效 Token 集合上统计均值与方差，避免被大量 Padding 0 拉偏基准分布。
-   - 两阶段分离与更新策略:
-     Rollout 阶段在 no_grad 下执行采样与基线评估；随后在大 Batch 内部切分 Mini-batch，执行极少量 Epoch (通常 1~2 轮) 的 PPO-Clip 迭代，平衡样本利用率与分布稳定性。
+四、关键数值稳定性设计:
+    - Masked Whitening: 优势归一化
+    仅在 M_gen == 1 的有效动作步上统计均值与方差，
+    避免 PAD 的全零张量稀释方差或偏移基线。
+    - Token-Weighted Averaging: 最终 Actor/Critic Loss 的分母严格除以真实有效动作数
+    (\sum M_gen)，确保梯度大小与变长批次的实际信息量严格对齐。
 """
 
 class RLHF_PPO:
@@ -68,8 +77,10 @@ class RLHF_PPO:
         """
         is_eos = (gen_tokens == self.eos_token_id)
         eos_cumsum = torch.cumsum(is_eos, dim=-1)
-        # 还没遇到 eos (cumsum == 0) 或 正好是首个 eos (is_eos=True 且 cumsum==1)
         gen_mask = (eos_cumsum == 0) | (is_eos & (eos_cumsum == 1))
+        # 排除可能已经存在的 pad_token
+        is_not_pad = (gen_tokens != self.pad_token_id)
+        gen_mask = gen_mask & is_not_pad
         return gen_mask.float()
 
     @torch.no_grad()
@@ -79,9 +90,6 @@ class RLHF_PPO:
         attention_mask: torch.Tensor,   # shape: (B, L)
         prompt_len: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        计算每个 token 的 KL 惩罚，并在最后一个有效 token 上注入 Reward 标量
-        """
         B, L = seq_tokens.shape
         gen_tokens = seq_tokens[:, prompt_len:]    # (B, gen_len)
         
@@ -100,11 +108,10 @@ class RLHF_PPO:
         rewards = -self.kl_coef * kl
 
         # 4. 注入 Reward Model 标量奖励 到最后一个生成 token
-        # RM 给出针对整个序列的标量评分 (B,)
-        rm_score = self.reward_model(seq_tokens, attention_mask=attention_mask)
+        rm_score = self.reward_model(seq_tokens, attention_mask=attention_mask)   # (B,)
         
         # 找到每个 batch 中最后一个有效 token 的索引 (即首个 <eos> 或达到最大长度处)
-        last_indices = gen_mask.sum(dim=-1).long() - 1
+        last_indices = gen_mask.sum(dim=-1).long() - 1  # 不考虑全为非法 Pad
         for b in range(B):
             rewards[b, last_indices[b]] += rm_score[b]
 
@@ -121,21 +128,40 @@ class RLHF_PPO:
         """针对 Token 序列计算反向 GAE"""
         B, T = rewards.shape
         advantages = torch.zeros_like(rewards)  # 优势估计数组
-        gae = 0                                 # 初始化 GAE 累计值为 0
+        last_gae = torch.zeros(B,)  # 初始化 GAE 累计值为 0
 
         for t in reversed(range(T)):    # 从后往前计算
-            next_value = values[:, t + 1] if t + 1 < T else 0.0
-            # TD Error (时序差分误差): (真实奖励 + 对未来的折现预测) - 当前预测
-            delta = rewards[:, t] + self.gamma * next_value - values[:, t]
-            gae = delta + self.gamma * self.lam * gae
-            advantages[:, t] = gae * gen_mask[:, t]
+            # 若下一步存在，仅在下一步也是有效动作时保留价值预测，否则阻断为 0
+            if t == T - 1:
+                next_val = torch.zeros(B, device=rewards.device)
+            else:
+                next_val = values[:, t + 1] * gen_mask[:, t + 1]
+            
+            # 1. 仅在有效动作步计算单步 TD-Error
+            delta = (rewards[:, t] + self.gamma * next_val - values[:, t]) * gen_mask[:, t]
+            
+            # 2. 关键阻断: 若当前步无效(已过EOS)，递归累计的 last_gae 必须清零，绝不向前传递
+            last_gae = (delta + self.gamma * self.lam * last_gae) * gen_mask[:, t]
+            advantages[:, t] = last_gae
 
         returns = advantages + values
         return advantages, returns  # 优势 回报
 
+    @staticmethod
+    def masked_whiten(advantages: torch.Tensor, mask: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+        """仅对有效 Token 区域进行无偏标准化"""
+        mask_sum = mask.sum()
+        if mask_sum == 0:
+            return advantages
+        mean = (advantages * mask).sum() / mask_sum
+        var = (((advantages - mean) ** 2) * mask).sum() / mask_sum
+        std = torch.sqrt(var + eps)
+        return ((advantages - mean) / std) * mask
+
     def loss_step(
         self,
         seq_tokens: torch.Tensor,
+        attention_mask: torch.Tensor,
         prompt_len: int,
         old_log_probs: torch.Tensor,  # (B, gen_len)
         old_values: torch.Tensor,     # (B, gen_len)
@@ -149,11 +175,14 @@ class RLHF_PPO:
         gen_tokens = seq_tokens[:, prompt_len:]
 
         # 1. 重新前向推理,获得当前 Actor log_prob 与 Critic value
-        new_logits = self.actor(seq_tokens).logits[:, prompt_len - 1 : -1, :]
+        new_logits = self.actor(seq_tokens, attention_mask=attention_mask).logits[:, prompt_len - 1 : -1, :]
         new_log_probs = new_logits.log_softmax(dim=-1).gather(2, gen_tokens.unsqueeze(-1)).squeeze(-1)
-        new_values = self.critic(seq_tokens)[:, prompt_len:]
+        new_values = self.critic(seq_tokens, attention_mask=attention_mask)[:, prompt_len:]
+        
+        # 2. 对优势进行 Masked Whiten 标准化
+        norm_advantages = self.masked_whiten(advantages, gen_mask)
 
-        # 2. Actor Loss (PPO-Clip)
+        # 3. Actor Loss (PPO-Clip)
         ratio = torch.exp(new_log_probs - old_log_probs)
         surr1 = ratio * advantages
         surr2 = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * advantages
@@ -254,6 +283,7 @@ if __name__ == "__main__":
             # 切出当前 Mini-Batch
             metrics = rlhf.loss_step(
                 seq_tokens=seq_tokens[batch_idx],
+                attention_mask=attention_mask[batch_idx],
                 prompt_len=PROMPT_LEN,
                 old_log_probs=old_log_probs[batch_idx],
                 old_values=old_values[batch_idx],
