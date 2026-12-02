@@ -1,114 +1,69 @@
-## LLM 算法原理学习和工程实验仓库
+# LLM From Scratch · 大模型面试白板复习与实验仓库
 
-[llm_from_scratch](https://github.com/ningshixian/llm_from_scratch)：LLM 算法原理和工程实验仓库，包括 Transformer 的基本组件实现、KV 缓存、**GPT 类主流大模型架构、minimind-LLM 全阶段极简复现、Post-Traning（SFT、DPO、GRPO...）、**
+面向 LLM 算法岗技术面试的极简手撕与原理实验仓库，按 **00 → 18** 面试考点顺序组织，聚焦**模型架构、后训练对齐、推理加速、量化与分布式并行、RAG 与 Agent 工程**五大核心板块。所有核心白板脚本均保持零冗余依赖、结构清晰，可在 CPU 上秒级运行验证。
 
-* [bpe](https://github.com/ningshixian/llm_from_scratch/tree/main/bpe)：学习和复现了BPE tokenizer
-* [position](https://github.com/ningshixian/llm_from_scratch/tree/main/%E4%BD%8D%E7%BD%AE%E7%BC%96%E7%A0%81)：常见的位置编码实现 RoPE、YaRN
-* [attention](https://github.com/ningshixian/llm_from_scratch/tree/main/attention)：一些常见的注意力机制 MHA/GQA/MLA
-* [kv-cache](https://github.com/ningshixian/llm_from_scratch/tree/main/kv-cache)：学习 KV 缓存是如何用空间换时间滴.
-* [moe](https://github.com/ningshixian/llm_from_scratch/tree/main/moe)：了解下 MOE 架构的实现
-* [gpt](https://github.com/ningshixian/llm_from_scratch/tree/main/gpt)、[llama](https://github.com/ningshixian/llm_from_scratch/tree/main/llama)、[olmo3](https://github.com/ningshixian/llm_from_scratch/tree/main/olmo3)、[qwen3](https://github.com/ningshixian/llm_from_scratch/tree/main/qwen3)：**复现一些 decoder-only的 GPT 类热门模型**
-* [SFT](https://github.com/ningshixian/llm_from_scratch/tree/main/sft)：包括**指令微调、LoRA微调.....**
-* [DPO](https://github.com/ningshixian/llm_from_scratch/tree/main/dpo)、[GRPO](https://github.com/ningshixian/llm_from_scratch/tree/main/grpo)、[KTO](https://github.com/ningshixian/llm_from_scratch/tree/main/kto)、[PPO](https://github.com/ningshixian/llm_from_scratch/tree/main/ppo)、[reinforce++](https://github.com/ningshixian/llm_from_scratch/tree/main/reinforce%2B%2B)
-* [QwenGRPO.ipynb](https://github.com/ningshixian/llm_from_scratch/blob/main/grpo/QwenGRPO.ipynb)：基于通义千问2.5的0.5B模型，复现DeepSeek R1的顿悟时刻
-* [minimind-LLM全阶段极简复现](<https://github.com/ningshixian/llm_from_scratch/tree/main/%23minimind-LLM%E5%85%A8%E9%98%B6%E6%AE%B5%E6%9E%81%E7%AE%80%E5%A4%8D%E7%8E%B0%20>) **：** **很 nice 的一个项目，实现了一个极简结构的 LLM，以及全阶段的训练过程：数据集清洗、预训练(Pretrain)、监督微调(SFT)、LoRA微调、直接偏好优化(DPO)、强化学习训练(RLAIF: PPO/GRPO等)
+---
 
-# 目录结构与学习路线
+## 高频面试白板速查索引
 
-## 00：PyTorch 参考资料
+### 1. 基础组件与训练控制 (`00_Prerequisites/` ~ `02_Transformer/`)
+| 高频考点 | 核心内容 | 代码路径 |
+|---|---|---|
+| PyTorch 速查 | PyTorch 常用算子与张量操作手册 | `00_Prerequisites/Pytorch/` |
+| 激活函数 | SwiGLU、Softmax、常见激活函数对比 | `01_Foundation/01_activations/swiglu.py` |
+| 归一化 | LayerNorm、RMSNorm 手写实现与对比 | `01_Foundation/02_normalization/layernorm_and_rmsnorm.py` |
+| 位置编码 | Sin-Cos PE、RoPE（奇偶配对版 / 半维旋转 `rotate_half` 版）、YaRN | `01_Foundation/03_position_encoding/rope_interleaved.py`, `rope_rotate_half.py`, `sin_cos_pe.py` |
+| 分词器 | BPE 从零手撕与最小实现 | `01_Foundation/04_tokenization/bpe/bpe_minimal.py`, `minbpe.py` |
+| 损失与反向传播 | CrossEntropy、SFT Loss、手写 ReLU/CE/RMSNorm/Attention Backward (`autograd.Function`) | `01_Foundation/05_loss_and_backward/cross_entropy_loss.py`, `sft_causal_lm_loss.py`, `manual_backward_ce_rmsnorm_attn.py` |
+| 优化器与训练控制 | AdaGrad、Adam、Muon；Warmup+Cosine LR、梯度裁剪、梯度累积、Activation Checkpointing | `01_Foundation/06_optimizers_and_training/adam.py`, `adagrad.py`, `muon/muon.py`, `lr_schedule_grad_accum_ckpt.py` |
+| Transformer 主干 | Self-Attention、Causal Mask、MHA、LayerNorm、FFN、Transformer Block 与玩具 LM 训练 | `02_Transformer/01_self_attention.py` ~ `07_train_toy_lm.py` |
 
-`00_pytorch手册/` 保存 PyTorch 速查表和常用函数手册，主要作为学习时的辅助资料。
+### 2. 注意力与主流模型架构 (`03_Attention/` ~ `09_DeepSeek_V4/`)
+| 高频考点 | 核心内容 | 代码路径 |
+|---|---|---|
+| 注意力演进 | MHA / MQA / GQA / MLA（含 RoPE + KV Cache） | `03_Attention/01_MHA/mha.py`, `02_MQA/mqa.py`, `03_GQA/gqa.py`, `04_MLA/mla_rope_kvcache.py` |
+| 高效注意力 | FlashAttention（Online Softmax + 分块前向）、Sliding Window Attention、Linear Attention | `03_Attention/05_Flash_Attention/online_softmax_flash_attention.py`, `06_Sliding_Window_Attention/sliding_window_attention.py`, `07_Linear_Attention/linear_attention.py` |
+| 经典与前沿架构 | BERT、GPT-2 (KV Cache)、Llama 3、DeepSeek-V3/V4 | `04_BERT/`, `05_GPT2/gpt_with_kv_cache.py`, `06_Llama3/transformer.py`, `08_DeepSeek_V3/deepseek_v3_model.py`, `09_DeepSeek_V4/` |
+| 混合专家 (MoE) | Top-K 稀疏路由、Auxiliary Load Balancing Loss | `07_MoE/sparse_moe_topk_router.py`, `07_MoE/moe_load_balancing_loss.py` |
 
-## 01：基础组件
+### 3. 后训练：SFT / PEFT / RLHF / 蒸馏 (`10_SFT_and_PEFT/` ~ `12_Distillation_OPD/`)
+| 高频考点 | 核心内容 | 代码路径 |
+|---|---|---|
+| SFT 与参数高效微调 | SFT 数据掩码 (`-100`) 与训练循环、LoRA 旁路与权重合并、rsLoRA / DoRA 与参数预算 | `10_SFT_and_PEFT/01_sft_mask_and_training_loop.py`, `02_lora_and_weight_merge.py`, `03_lora_rslora_dora.py`, `04_sft_end_to_end.py` |
+| 奖励模型 (RM) | Last-Token RewardHead、Bradley-Terry 成对损失、Brier 温度校准 | `11_RLHF_and_Alignment/01_Reward_Model/bradley_terry_reward_model.py` |
+| 在线 RLHF (PPO) | 标准 PPO-Clip + GAE、4-Model RLHF-PPO（动态 `<eos>` 掩码、Masked Whiten、GAE 边界阻断） | `11_RLHF_and_Alignment/02_PPO/ppo_clip_gae.py`, `rlhf_ppo_4model.py` |
+| 偏好对齐与无 Critic 优化 | DPO、GRPO、KTO（二元反馈 + KL 基线）、RLOO（留一基线）、REINFORCE++、DAPO | `11_RLHF_and_Alignment/03_DPO/dpo_loss.py`, `04_GRPO/grpo_loss.py`, `05_KTO/kto_loss.py`, `06_RLOO/rloo_loss.py`, `07_REINFORCE_PlusPlus/`, `08_DAPO/` |
+| 知识蒸馏与 OPD | Forward KL / Reverse KL / Generalized JSD 与 On-Policy Distillation (GKD/OPD) | `12_Distillation_OPD/01_kd_and_on_policy_distillation.py`, `02_opd_loss_notebook.ipynb` |
 
-`01_Foundation/` 用于理解构成 LLM 的基础算法：
+### 4. 推理、评测、量化与分布式 (`13_Inference_and_Serving/` ~ `16_Distributed_Parallelism/`)
+| 高频考点 | 核心内容 | 代码路径 |
+|---|---|---|
+| 解码与投机采样 | Greedy、Temperature、Top-K、Top-P、Repetition Penalty、Beam Search、贪心/概率拒绝采样版 Speculative Decoding | `13_Inference_and_Serving/01_decoding_and_speculative_sampling.py` |
+| KV Cache 与复用 | MHA/GQA/MLA KV Cache、预分配 Cache、vLLM PagedAttention、Prefix Cache、SGLang RadixAttention | `13_Inference_and_Serving/02_kvcache_mha_gqa_mla.py`, `03_vllm_paged_attention.py`, `04_prefix_cache_matching.py`, `05_sglang_radix_attention.py` |
+| 推理调度 | Continuous Batching + Chunked Prefill 调度 | `13_Inference_and_Serving/06_continuous_batching_chunked_prefill.py` |
+| 模型评测 | 手写 BLEU / ROUGE / Perplexity，LightEval / Ragas / DeepEval / LLM-as-a-Judge | `14_Evaluation/metrics/`, `14_Evaluation/` |
+| 模型量化与 QAT | 对称/非对称量化与反量化 (Per-Tensor / Per-Channel / Per-Group)、EMA Observer + STE 伪量化 | `15_Quantization/01_quantization_w8a16_and_qat_ste.py` |
+| 大模型激活与 KV 量化 | SmoothQuant 通道平滑迁移激活异常值、KIVI KV Cache 异轴量化 | `15_Quantization/02_smoothquant_and_kv_quantization.py` |
+| 张量并行 (TP) | Megatron-LM Column/Row Parallel、配对 MLP 单次 All-Reduce、GQA Head TP 规划 | `16_Distributed_Parallelism/01_tensor_parallel_megatron.py` |
+| ZeRO 与流水线并行 | ZeRO-1/2/3 显存账本对比、GPipe (Fill-Drain) vs 1F1B 调度气泡率与峰值激活 | `16_Distributed_Parallelism/02_zero_and_pipeline_1f1b.py` |
+| 序列并行 (CP) | Ring Attention 序列切分与 Online Softmax 环形归并 | `16_Distributed_Parallelism/03_context_parallel_ring_attention.py` |
 
-- `activations/`：激活函数及相关 Notebook。
-- `losses/`：交叉熵、梯度推导和困惑度相关基础。
-- `normalization/`：LayerNorm、RMSNorm 的手动实现和对比分析。
-- `optimizers/`：AdaGrad、Adam、Muon 等优化器的实现与总结。
-- `position/`：正弦位置编码、RoPE、YaRN 及长度外推实验。
-- `tokenization/`：BPE 从零实现，以及 Hugging Face Tokenizers、tiktoken 的使用实验。
+### 5. RAG 与 Agent 工程 (`17_RAG/`, `18_Agent/`)
+| 高频考点 | 核心内容 | 代码路径 |
+|---|---|---|
+| 分块与检索评测 | 滑动窗口与递归语义分块、Recall@K / MRR@K / NDCG@K | `17_RAG/01_chunking_and_retrieval_metrics.py` |
+| 混合检索与重排 | Okapi BM25 从零实现、Dense Cosine 检索、RRF 倒数排序融合、MMR 多样性重排 | `17_RAG/02_hybrid_retrieval_bm25_rrf_mmr.py` |
+| Agent 工具与循环 | Tool Schema 注册校验、ReAct (`Thought/Action/Observation`) 调度与容错闭环 | `18_Agent/01_react_and_tool_calling.py` |
+| 记忆管理与 Agentic RL | 上下文滑动窗口摘要压缩、多轮轨迹 Action Mask（排除 Tool Observation）、折扣回报归因 | `18_Agent/02_context_memory_and_agentic_rl.py` |
 
-## 02：Transformer
+---
 
-`02_Transformer_xdg/` 同时覆盖组件级实现和完整 Encoder-Decoder Transformer：
+## 参考资料
 
-- `Transformer_Block_Numpy/`：使用 NumPy 实现 Self-Attention、MHA、因果掩码、LayerNorm、RMSNorm 和位置编码，适合推导和面试手撕。
-- `Transformer_Block_PyTorch✔/`：使用 PyTorch 分步骤实现 Self-Attention、Causal Attention、MHA、Norm、FFN 和 Transformer Block。
-- `transformer.py`：完整 Encoder、Decoder、Cross-Attention、位置编码和 Transformer 模型。
-- `main.py`：字符级 tokenizer、翻译数据集、训练、验证、checkpoint 和生成流程；默认数据位于 `notebooks/data.json`，默认输出位于 `output/`。
-- `notebooks/`：按框架、Attention、位置编码、LayerNorm、完整 Transformer 的顺序组织学习内容。
-
-## 03—07：经典与主流模型架构
-
-- `03_BERT/`：BERT 原理笔记与 Transformers 使用示例。
-- `04_GPT/`：GPT 风格 Decoder-only 模型，包括因果 MHA、LayerNorm、GELU、FFN、TransformerBlock、文本生成及 KV Cache 版本。
-- `05_ Llama2_llm/`：Llama 风格实现，核心组件包括 RMSNorm、RoPE、Grouped Query Attention、SwiGLU/FFN 和 Decoder Layer。注意该目录名包含空格，shell 命令中必须正确引用。
-- `06_deepseek_v3_xdg/`：DeepSeek-V3 架构研究，覆盖 MLA、MoE、路由与负载均衡、YaRN、多 Token 预测、并行线性层及 FP8 相关接口。`model.py` 引用了 `kernel` 中的量化/GEMM 接口，运行前需确认相应实现或环境存在。
-- `07_MoE/`：稀疏 MoE、Top-k Router、Expert 和带 MoE 的小型语言模型实验。
-
-## 08：注意力与推理加速
-
-- `08_attention_mha_gqa_mla/`：MHA、MQA、GQA、MLA、Linear Attention 和教学版 Flash Attention 的独立实现，用于比较不同注意力机制的参数量、KV Cache 占用和计算方式。
-- `08_kv_cache/`：KV Cache 原理与 GPT 变体实验，包括 MHA、GQA、MLA、MoE 和 FFN 相关缓存/性能对比。
-
-## 09：解码与采样
-
-`09_Sampling/` 实现 Temperature、Top-k、Top-p、组合采样和 Beam Search，重点理解 logits 变换、概率归一化、候选截断与随机性控制。
-
-## A0：前沿模型训练与架构复现
-
-`A0_frontier_model_training/` 用于研究较新的完整模型和训练工程：
-
-- `qwen3/`：Qwen3 Dense/MoE 及 KV Cache 的独立 Notebook 实现。
-- `qwen3.5/`：Qwen3.5 0.8B 的从零风格实现，包含线性注意力与全注意力交替结构以及 KV Cache 版本。
-- `olmo3/`：OLMo 3 独立实现及 KV Cache 版本。
-- `nanochat/`：较完整的预训练、SFT、评测和聊天工程，拥有独立 `pyproject.toml`，应视为子项目。
-- `SmolLM3/`、`minimind-LLM/`：完整参考项目或训练资料，修改前先阅读各自 README、许可证和局部约定。
-
-Qwen3、Qwen3.5、OLMo 3 的 `tests/` 会使用 tiny config 检查输出形状，并在依赖可用时把自实现权重映射到 Hugging Face 官方实现，使用 `torch.testing.assert_close` 验证数值一致性。这是前沿架构复现的优先验证方式。
-
-## A1：预训练与监督微调
-
-`A1_sft/` 包括：
-
-- 预训练和全参数 SFT 脚本。
-- 对话模板、数据预处理、Dataset、Collator 和 Trainer 流程。
-- LoRA、QLoRA 的 PyTorch/NumPy 教学实现。
-- DeepSpeed ZeRO 配置和训练 shell 脚本。
-- 基于 Qwen 与 Alpaca 类数据的 Notebook 实验。
-
-此模块可能依赖模型权重、在线数据集、GPU、多卡环境和实验跟踪服务，不应把完整训练当作默认验证方式。
-
-## A2：偏好对齐与强化学习
-
-`A2_rl-xpo/` 覆盖 RLHF 及多种策略优化方法：
-
-- `dpo/`：Bradley-Terry 偏好模型、DPO 损失及完整数据到训练流程。
-- `grpo/`：组内优势标准化、KL 估计与 GRPO 损失。
-- `ppo/`：PPO/RLHF 推导和教学实现。
-- `kto/`、`dapo/`、`reinforce++/`：其他偏好优化或在线强化学习实验。
-
-分析此目录代码时，要明确区分 policy、reference model、reward/verifier、old policy、value model，以及 sequence-level reward 与 token-level log-probability。
-
-## A3：评测
-
-`A3_evaluatiom/`（目录名当前拼写如此）包括：
-
-- 手写 BLEU、ROUGE-1、Perplexity 指标。
-- LightEval、Ragas、DeepEval 和 LLM-as-a-Judge 的实验。
-
-部分评测脚本可能需要外部模型、API 凭证或网络服务，运行前先检查环境，不要提交密钥。
-
-# 参考
-
-1. ~~[datawhalechina](https://github.com/datawhalechina)/[base-llm](https://github.com/datawhalechina/base-llm) （大模型基础与微调量化）~~
-2. [datawhalechina](https://github.com/datawhalechina)/[happy-llm](https://github.com/datawhalechina/happy-llm)（从零构建大模型）
-3. [datawhalechina](https://github.com/datawhalechina)/[diy-llm](https://github.com/datawhalechina/diy-llm)（斯坦福 CS336 中文课程）
+1. [datawhalechina/llm-algo-leetcode](https://github.com/datawhalechina/llm-algo-leetcode)
+2. [datawhalechina/happy-llm](https://github.com/datawhalechina/happy-llm)（从零构建大模型）
+3. [datawhalechina/diy-llm](https://github.com/datawhalechina/diy-llm)（斯坦福 CS336 中文课程）
 4. [xiaodongguan/MA-RLHF](https://github.com/dhcode-cpp/MA-RLHF/tree/main/lecture)
-5. [rasbt](https://github.com/rasbt)/[LLMs-from-scratch](https://github.com/rasbt/LLMs-from-scratch) ✅
-6. [The Smol Training Playbook](https://huggingface.co/spaces/HuggingFaceTB/smol-training-playbook)（HuggingFace Smol3模型训练手册）
-7. [~~labml.ai 带注释的 PyTorch 版论文实现~~](https://nn.labml.ai/zh/index.html)
-8. [deep-ml](https://www.deep-ml.com/collections) 类似于Leetcode一样的刷题网站
-9. [duoan/TorchCode](https://github.com/duoan/TorchCode) 白板手撕 Transformer 面试的刷题平台
+5. [rasbt/LLMs-from-scratch](https://github.com/rasbt/LLMs-from-scratch)
+6. [The Smol Training Playbook](https://huggingface.co/spaces/HuggingFaceTB/smol-training-playbook)
+7. [duoan/TorchCode](https://github.com/duoan/TorchCode)（白板手撕 Transformer 面试刷题）
