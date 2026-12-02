@@ -29,10 +29,10 @@
 ### 3. 后训练：SFT / PEFT / RLHF / 蒸馏 (`10_SFT_and_PEFT/` ~ `12_Distillation_OPD/`)
 | 高频考点 | 核心内容 | 代码路径 |
 |---|---|---|
-| SFT 与参数高效微调 | SFT 数据掩码 (`-100`) 与训练循环、LoRA 旁路与权重合并、rsLoRA / DoRA 与参数预算 | `10_SFT_and_PEFT/01_sft_mask_and_training_loop.py`, `02_lora_and_weight_merge.py`, `03_lora_rslora_dora.py`, `04_sft_end_to_end.py` |
+| SFT 与参数高效微调 | SFT 数据掩码 (`-100`) 与训练循环、Sequence Packing 4D 掩码与位置重置、LoRA 旁路与权重合并、rsLoRA / DoRA 与参数预算 | `10_SFT_and_PEFT/01_sft_mask_and_training_loop.py`, `05_sft_packing_4d_mask.py`, `02_lora_and_weight_merge.py`, `03_lora_rslora_dora.py`, `04_sft_end_to_end.py` |
 | 奖励模型 (RM) | Last-Token RewardHead、Bradley-Terry 成对损失、Brier 温度校准 | `11_RLHF_and_Alignment/01_Reward_Model/bradley_terry_reward_model.py` |
 | 在线 RLHF (PPO) | 标准 PPO-Clip + GAE、4-Model RLHF-PPO（动态 `<eos>` 掩码、Masked Whiten、GAE 边界阻断） | `11_RLHF_and_Alignment/02_PPO/ppo_clip_gae.py`, `rlhf_ppo_4model.py` |
-| 偏好对齐与无 Critic 优化 | DPO、GRPO、KTO（二元反馈 + KL 基线）、RLOO（留一基线）、REINFORCE++、DAPO | `11_RLHF_and_Alignment/03_DPO/dpo_loss.py`, `04_GRPO/grpo_loss.py`, `05_KTO/kto_loss.py`, `06_RLOO/rloo_loss.py`, `07_REINFORCE_PlusPlus/`, `08_DAPO/` |
+| 偏好对齐与无 Critic 优化 | DPO / IPO / SimPO / ORPO、GRPO / Dr. GRPO / DAPO / GSPO / CISPO、KTO、RLOO、REINFORCE++ | `11_RLHF_and_Alignment/03_DPO/dpo_loss.py`, `preference_variants_simpo_orpo_ipo.py`, `04_GRPO/grpo_loss.py`, `rlvr_variants_drgrpo_dapo_gspo_cispo.py`, `05_KTO/kto_loss.py`, `06_RLOO/rloo_loss.py`, `07_REINFORCE_PlusPlus/`, `08_DAPO/` |
 | 知识蒸馏与 OPD | Forward KL / Reverse KL / Generalized JSD 与 On-Policy Distillation (GKD/OPD) | `12_Distillation_OPD/01_kd_and_on_policy_distillation.py`, `02_opd_loss_notebook.ipynb` |
 
 ### 4. 推理、评测、量化与分布式 (`13_Inference_and_Serving/` ~ `16_Distributed_Parallelism/`)
