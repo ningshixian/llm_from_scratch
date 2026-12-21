@@ -1,17 +1,19 @@
 """
-Modern Decoder LLM (Qwen3 / SmolLM3 / Llama-3 style):
-- Pre-RMSNorm + SwiGLU MLP (no bias) + optional Sparse MoE
-- Grouped-Query Attention (GQA) + QK-Norm (stabilizes RL / long training)
-- RoPE (Rotary Position Embeddings)
+Modern Decoder LLM (Qwen3 / SmolLM3 / DeepSeek / Llama-3 style):
+- Pre-RMSNorm + SwiGLU MLP (no bias) + optional Sparse MoE (routed + shared experts + z-loss)
+- Grouped-Query Attention (GQA) + QK-Norm (stabilizes RL & long-context training)
+- RoPE with optional NTK-aware context scaling + dynamic extend_context()
 - Tied Input/Output Embeddings (critical parameter savings on small LLMs)
-- Built-in KV Cache + forward_hidden() for RewardHead / ValueHead
-- From-scratch LoRA adapters (apply_lora / merge_lora) + Checkpoint I/O
+- Built-in KV Cache (reset/crop + incremental prefill + left-padded batched decode)
+- Top-K / Top-P / Min-P sampling + atomic stop_ids (e.g. <|im_end|>, </tool_call>)
+- From-scratch LoRA / RSLoRA adapters (apply_lora / merge_lora) + Checkpoint I/O
 """
 
 from __future__ import annotations
 
 import copy
 import math
+from collections.abc import Collection
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -31,18 +33,22 @@ class ModernLLMConfig:
     n_layers: int = 4
     ffn_hidden: int | None = None
     rope_theta: float = 10_000.0
+    rope_scaling: float = 1.0
     norm_eps: float = 1e-6
     qk_norm: bool = True
     tie_embeddings: bool = True
     # Optional Mixture-of-Experts (0 = dense SwiGLU MLP)
     n_experts: int = 0
     moe_top_k: int = 2
+    n_shared_experts: int = 0
     moe_aux_loss_coef: float = 0.01
+    router_z_loss_coef: float = 0.001
 
     def __post_init__(self) -> None:
         assert self.n_embed % self.n_head == 0, "n_embed must be divisible by n_head"
         assert self.n_head % self.n_kv_head == 0, "n_head must be divisible by n_kv_head"
         assert (self.n_embed // self.n_head) % 2 == 0, "head_dim must be even for RoPE"
+        assert self.rope_scaling >= 1.0, "rope_scaling must be >= 1.0"
         if self.n_experts > 0:
             assert 1 <= self.moe_top_k <= self.n_experts, "moe_top_k must be in [1, n_experts]"
         if self.ffn_hidden is None:
@@ -65,8 +71,17 @@ class RMSNorm(nn.Module):
         return (normed * self.weight.float()).to(x.dtype)
 
 
-def precompute_rope(head_dim: int, max_len: int, theta: float = 10_000.0) -> tuple[torch.Tensor, torch.Tensor]:
-    inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+def precompute_rope(
+    head_dim: int,
+    max_len: int,
+    theta: float = 10_000.0,
+    rope_scaling: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precompute RoPE cos/sin tables with optional NTK-aware base scaling."""
+    theta_eff = theta
+    if rope_scaling > 1.0 and head_dim > 2:
+        theta_eff = theta * (rope_scaling ** (head_dim / (head_dim - 2)))
+    inv_freq = 1.0 / (theta_eff ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
     pos = torch.arange(max_len, dtype=torch.float32)
     freqs = torch.outer(pos, inv_freq)
     return torch.cos(freqs), torch.sin(freqs)
@@ -82,6 +97,7 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
 
 class KVCache:
     def __init__(self, n_layers: int) -> None:
+        self.n_layers = n_layers
         self.keys: list[torch.Tensor | None] = [None] * n_layers
         self.values: list[torch.Tensor | None] = [None] * n_layers
         self.length: int = 0
@@ -94,6 +110,22 @@ class KVCache:
         self.keys[layer_idx] = k
         self.values[layer_idx] = v
         return k, v
+
+    def reset(self) -> None:
+        self.keys = [None] * self.n_layers
+        self.values = [None] * self.n_layers
+        self.length = 0
+
+    def crop(self, new_length: int) -> None:
+        """Roll back KV cache to `new_length` tokens (e.g. speculative decoding rejection)."""
+        if new_length >= self.length:
+            return
+        for i in range(self.n_layers):
+            k, v = self.keys[i], self.values[i]
+            if k is not None and v is not None:
+                self.keys[i] = k[:, :, :new_length, :]
+                self.values[i] = v[:, :, :new_length, :]
+        self.length = new_length
 
 
 class GroupedQueryAttention(nn.Module):
@@ -164,29 +196,41 @@ class SwiGLUMLP(nn.Module):
 
 
 class SparseMoE(nn.Module):
-    """Top-K Sparse Mixture-of-Experts with Switch-style load balancing auxiliary loss."""
+    """Top-K Sparse MoE with Switch load-balancing loss, ST-MoE z-loss, and optional shared experts."""
 
     def __init__(self, cfg: ModernLLMConfig) -> None:
         super().__init__()
         self.top_k = cfg.moe_top_k
         self.n_experts = cfg.n_experts
+        self.router_z_loss_coef = cfg.router_z_loss_coef
+        self.moe_aux_loss_coef = cfg.moe_aux_loss_coef
         self.router = nn.Linear(cfg.n_embed, cfg.n_experts, bias=False)
         expert_dim = max(64, (cfg.ffn_hidden or cfg.n_embed * 2) // 2)
         self.experts = nn.ModuleList([SwiGLUMLP(cfg, hidden_dim=expert_dim) for _ in range(cfg.n_experts)])
+        self.shared_experts = (
+            nn.ModuleList([SwiGLUMLP(cfg, hidden_dim=expert_dim) for _ in range(cfg.n_shared_experts)])
+            if cfg.n_shared_experts > 0
+            else None
+        )
         self.last_aux_loss: torch.Tensor | None = None
+        self.last_expert_load: torch.Tensor | None = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, T, D = x.shape
         x_flat = x.view(-1, D)
-        probs = F.softmax(self.router(x_flat).float(), dim=-1)
+        router_logits = self.router(x_flat).float()
+        probs = F.softmax(router_logits, dim=-1)
         topk_w, topk_idx = torch.topk(probs, k=self.top_k, dim=-1)
         topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True).clamp(min=1e-9)).to(x.dtype)
 
-        # Load-balancing loss: N * sum_i (fraction_tokens_i * mean_prob_i)
+        # Switch load-balancing loss: N * sum_i (f_i * p_i)
         one_hot = F.one_hot(topk_idx, num_classes=self.n_experts).float().sum(dim=1) / self.top_k
         f_i = one_hot.mean(dim=0)
         p_i = probs.mean(dim=0)
-        self.last_aux_loss = self.n_experts * (f_i * p_i).sum()
+        lb_loss = self.n_experts * (f_i * p_i).sum()
+        z_loss = (torch.logsumexp(router_logits, dim=-1) ** 2).mean()
+        self.last_aux_loss = self.moe_aux_loss_coef * lb_loss + self.router_z_loss_coef * z_loss
+        self.last_expert_load = f_i.detach()
 
         out = torch.zeros_like(x_flat)
         for k_pos in range(self.top_k):
@@ -196,6 +240,10 @@ class SparseMoE(nn.Module):
                 mask = idx_k == e_id
                 if mask.any():
                     out[mask] += w_k[mask] * expert(x_flat[mask])
+
+        if self.shared_experts is not None:
+            for shared in self.shared_experts:
+                out = out + shared(x_flat)
         return out.view(B, T, D)
 
 
@@ -220,6 +268,16 @@ class ModernBlock(nn.Module):
         return x
 
 
+def build_left_pad_causal_mask(valid_mask: torch.Tensor) -> torch.Tensor:
+    """4D causal mask (B, 1, L, L) for sequences with padding; pad queries attend only to self (no NaN)."""
+    L = valid_mask.size(1)
+    valid_q = valid_mask[:, :, None]
+    valid_k = valid_mask[:, None, :]
+    causal = torch.tril(torch.ones((L, L), dtype=torch.bool, device=valid_mask.device))[None, :, :]
+    diag = torch.eye(L, dtype=torch.bool, device=valid_mask.device)[None, :, :]
+    return ((valid_q & valid_k & causal) | ((~valid_q) & diag)).unsqueeze(1)
+
+
 class ModernLLM(nn.Module):
     rope_cos: torch.Tensor
     rope_sin: torch.Tensor
@@ -234,7 +292,7 @@ class ModernLLM(nn.Module):
         if cfg.tie_embeddings:
             self.lm_head.weight = self.token_embed.weight
 
-        cos, sin = precompute_rope(cfg.head_dim, cfg.context_length, cfg.rope_theta)
+        cos, sin = precompute_rope(cfg.head_dim, cfg.context_length, cfg.rope_theta, cfg.rope_scaling)
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
         self.aux_loss: torch.Tensor | None = None
@@ -248,6 +306,19 @@ class ModernLLM(nn.Module):
                 nn.init.normal_(p, mean=0.0, std=res_std)
             elif p.dim() >= 2:
                 nn.init.normal_(p, mean=0.0, std=std)
+
+    def extend_context(self, new_context_length: int, rope_scaling: float | None = None) -> None:
+        """Extend RoPE tables in-place without resetting trained weights."""
+        if new_context_length <= self.cfg.context_length and (rope_scaling is None or rope_scaling == self.cfg.rope_scaling):
+            return
+        self.cfg.context_length = max(self.cfg.context_length, new_context_length)
+        if rope_scaling is not None:
+            assert rope_scaling >= 1.0
+            self.cfg.rope_scaling = rope_scaling
+        dev = self.token_embed.weight.device
+        cos, sin = precompute_rope(self.cfg.head_dim, self.cfg.context_length, self.cfg.rope_theta, self.cfg.rope_scaling)
+        self.rope_cos = cos.to(dev)
+        self.rope_sin = sin.to(dev)
 
     def forward_hidden(
         self,
@@ -263,7 +334,7 @@ class ModernLLM(nn.Module):
             cos = self.rope_cos[position_ids]
             sin = self.rope_sin[position_ids]
         else:
-            assert start + T <= self.cfg.context_length, "Sequence exceeds context_length"
+            assert start + T <= self.cfg.context_length, f"Sequence ({start + T}) exceeds context_length ({self.cfg.context_length})"
             cos = self.rope_cos[start : start + T]
             sin = self.rope_sin[start : start + T]
         x = self.token_embed(idx)
@@ -290,7 +361,7 @@ class ModernLLM(nn.Module):
     def moe_aux_loss(self) -> torch.Tensor:
         if self.aux_loss is None:
             return torch.tensor(0.0, device=self.token_embed.weight.device)
-        return self.cfg.moe_aux_loss_coef * self.aux_loss
+        return self.aux_loss
 
     @torch.no_grad()
     def generate_with_logprobs(
@@ -302,34 +373,62 @@ class ModernLLM(nn.Module):
         temperature: float = 1.0,
         top_k: int | None = None,
         top_p: float | None = None,
+        min_p: float | None = None,
         greedy: bool = False,
+        prompt_mask: torch.Tensor | None = None,
+        stop_ids: Collection[int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        KV-cached batched generation returning:
-        - sequences: (B, P + G)
-        - response_mask: (B, P + G) bool (True only on real generated tokens incl. first eos)
-        - gen_logprobs: (B, G) float32 log-prob under full distribution
+        KV-cached batched generation with optional left-padded `prompt_mask` and atomic `stop_ids`:
+        - sequences: (B, P + steps)
+        - response_mask: (B, P + steps) bool (True only on real generated tokens incl. stop token)
+        - gen_logprobs: (B, steps) float32 log-prob at `temperature` under un-truncated distribution
         """
         self.eval()
         device = prompt_ids.device
         B, P = prompt_ids.shape
+        if P >= self.cfg.context_length or max_new_tokens <= 0:
+            empty_mask = torch.zeros((B, P), dtype=torch.bool, device=device)
+            empty_lp = torch.zeros((B, 0), dtype=torch.float32, device=device)
+            return prompt_ids.clone(), empty_mask, empty_lp
+
         steps = min(max_new_tokens, self.cfg.context_length - P)
         cache = KVCache(self.cfg.n_layers)
+        stop_set = set(stop_ids) if stop_ids is not None else {eos_id}
+        stop_tensor = torch.tensor(sorted(stop_set), dtype=prompt_ids.dtype, device=device)
 
         seqs = prompt_ids.clone()
         gen_mask = torch.zeros((B, steps), dtype=torch.bool, device=device)
         gen_logp = torch.zeros((B, steps), dtype=torch.float32, device=device)
         finished = torch.zeros(B, dtype=torch.bool, device=device)
 
-        logits = self.forward(prompt_ids, cache=cache)[:, -1, :]
+        use_pad_mask = prompt_mask is not None and not bool(prompt_mask.all().item())
+        if use_pad_mask:
+            assert prompt_mask is not None
+            pm = prompt_mask.bool()
+            pos_ids = (pm.long().cumsum(dim=1) - 1).clamp(min=0)
+            prefill_mask = build_left_pad_causal_mask(pm)
+            logits = self.forward(prompt_ids, cache=cache, position_ids=pos_ids, attn_mask=prefill_mask)[:, -1, :]
+            cur_pos = pm.long().sum(dim=1)
+            key_valid = pm.clone()
+        else:
+            logits = self.forward(prompt_ids, cache=cache)[:, -1, :]
+            cur_pos = torch.full((B,), P, dtype=torch.long, device=device)
+            key_valid = None
+
+        inv_temp = 1.0 / max(temperature, 1e-6)
         for t in range(steps):
-            scaled = logits.float() / max(temperature, 1e-6)
+            scaled = logits.float() * inv_temp
             full_log_probs = F.log_softmax(scaled, dim=-1)
 
             sample_logits = scaled
             if top_k is not None and 0 < top_k < sample_logits.size(-1):
                 v, _ = torch.topk(sample_logits, top_k)
                 sample_logits = sample_logits.masked_fill(sample_logits < v[:, [-1]], float("-inf"))
+            if min_p is not None and 0.0 < min_p < 1.0:
+                probs_raw = F.softmax(sample_logits, dim=-1)
+                max_prob = probs_raw.max(dim=-1, keepdim=True).values
+                sample_logits = sample_logits.masked_fill(probs_raw < (min_p * max_prob), float("-inf"))
             if top_p is not None and 0.0 < top_p < 1.0:
                 sorted_logits, sorted_idx = torch.sort(sample_logits, descending=True)
                 cum_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
@@ -352,20 +451,29 @@ class ModernLLM(nn.Module):
             out_tok = torch.where(active, next_tok, torch.full_like(next_tok, pad_id))
             seqs = torch.cat([seqs, out_tok.unsqueeze(1)], dim=1)
 
-            finished = finished | (next_tok == eos_id)
-            if finished.all():
+            hit_stop = (out_tok.unsqueeze(1) == stop_tensor.unsqueeze(0)).any(dim=1)
+            finished = finished | hit_stop
+            if finished.all() or t == steps - 1:
                 pad_rem = steps - 1 - t
                 if pad_rem > 0:
                     seqs = torch.cat([seqs, torch.full((B, pad_rem), pad_id, dtype=seqs.dtype, device=device)], dim=1)
                 break
-            logits = self.forward(out_tok.unsqueeze(1), cache=cache)[:, -1, :]
+
+            if use_pad_mask and key_valid is not None:
+                key_valid = torch.cat([key_valid, active.unsqueeze(1)], dim=1)
+                dec_mask = key_valid[:, None, None, :]
+                dec_pos = cur_pos.clamp(max=self.cfg.context_length - 1).unsqueeze(1)
+                logits = self.forward(out_tok.unsqueeze(1), cache=cache, position_ids=dec_pos, attn_mask=dec_mask)[:, -1, :]
+                cur_pos = cur_pos + active.long()
+            else:
+                logits = self.forward(out_tok.unsqueeze(1), cache=cache)[:, -1, :]
 
         full_mask = torch.cat([torch.zeros((B, P), dtype=torch.bool, device=device), gen_mask], dim=1)
         return seqs, full_mask, gen_logp
 
 
 # ---------------------------------------------------------------------------
-# Reward Model & Actor-Critic Value Head (Week 1/2: RM + PPO)
+# Reward Model & Actor-Critic Value Head (RLHF: RM + PPO)
 # ---------------------------------------------------------------------------
 
 class RewardModel(nn.Module):
@@ -377,8 +485,14 @@ class RewardModel(nn.Module):
         self.reward_head = nn.Linear(backbone.cfg.n_embed, 1, bias=False)
         nn.init.zeros_(self.reward_head.weight)
 
-    def forward(self, idx: torch.Tensor, seq_lengths: torch.Tensor | None = None) -> torch.Tensor:
-        hidden = self.backbone.forward_hidden(idx)
+    def forward(
+        self,
+        idx: torch.Tensor,
+        seq_lengths: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        hidden = self.backbone.forward_hidden(idx, position_ids=position_ids, attn_mask=attn_mask)
         scores = self.reward_head(hidden).squeeze(-1)  # (B, T)
         if seq_lengths is None:
             return scores[:, -1]
@@ -395,28 +509,33 @@ class ActorCritic(nn.Module):
         self.value_head = nn.Linear(backbone.cfg.n_embed, 1, bias=False)
         nn.init.zeros_(self.value_head.weight)
 
-    def forward(self, idx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        hidden = self.backbone.forward_hidden(idx)
+    def forward(
+        self,
+        idx: torch.Tensor,
+        position_ids: torch.Tensor | None = None,
+        attn_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden = self.backbone.forward_hidden(idx, position_ids=position_ids, attn_mask=attn_mask)
         logits = self.backbone.lm_head(hidden)
         values = self.value_head(hidden).squeeze(-1)
         return logits, values
 
 
 # ---------------------------------------------------------------------------
-# From-Scratch LoRA (Week 1: Full SFT vs LoRA ablation)
+# From-Scratch LoRA / RSLoRA (Full SFT vs LoRA ablation)
 # ---------------------------------------------------------------------------
 
 class LoRALinear(nn.Module):
-    """Low-Rank Adaptation wrapper around a frozen nn.Linear: y = W x + (alpha/r) B (A x)."""
+    """Low-Rank Adaptation wrapper around a frozen nn.Linear: y = W x + scale * B (A x)."""
 
-    def __init__(self, base: nn.Linear, rank: int = 8, alpha: float = 16.0) -> None:
+    def __init__(self, base: nn.Linear, rank: int = 8, alpha: float = 16.0, rslora: bool = False) -> None:
         super().__init__()
         self.base = base
         self.base.weight.requires_grad_(False)
         if self.base.bias is not None:
             self.base.bias.requires_grad_(False)
         self.rank = rank
-        self.scale = alpha / rank
+        self.scale = alpha / math.sqrt(rank) if rslora else alpha / rank
         dev, dt = base.weight.device, base.weight.dtype
         self.lora_A = nn.Parameter(torch.empty(rank, base.in_features, device=dev, dtype=dt))
         self.lora_B = nn.Parameter(torch.zeros(base.out_features, rank, device=dev, dtype=dt))
@@ -444,16 +563,19 @@ def apply_lora(
     model: nn.Module,
     rank: int = 8,
     alpha: float = 16.0,
+    rslora: bool = False,
     target_suffixes: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj", "gate", "up", "down"),
 ) -> int:
     """Freeze base weights and inject LoRALinear on matching linear layers. Returns trainable param count."""
+    if any(isinstance(m, LoRALinear) for m in model.modules()):
+        raise RuntimeError("LoRA is already applied to this model; call merge_lora() first.")
     for p in model.parameters():
         p.requires_grad_(False)
     for name, module in list(model.named_modules()):
         if isinstance(module, nn.Linear) and name.endswith(target_suffixes):
             parent_name, _, attr = name.rpartition(".")
             parent = model.get_submodule(parent_name) if parent_name else model
-            setattr(parent, attr, LoRALinear(module, rank=rank, alpha=alpha))
+            setattr(parent, attr, LoRALinear(module, rank=rank, alpha=alpha, rslora=rslora))
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
@@ -468,6 +590,13 @@ def merge_lora(model: nn.Module) -> nn.Module:
     for p in merged.parameters():
         p.requires_grad_(True)
     return merged
+
+
+def count_parameters(model: nn.Module) -> tuple[int, int]:
+    """Return (total_params, trainable_params)."""
+    total = sum(p.numel() for p in model.parameters())
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    return total, trainable
 
 
 # ---------------------------------------------------------------------------

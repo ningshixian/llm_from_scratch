@@ -1,5 +1,5 @@
 """
-Week 1/2 Stage: Bradley-Terry Reward Model + Classic RLHF PPO (GAE + Clipped Policy/Value Loss).
+Week 1/2 Stage: Bradley-Terry Reward Model + Classic RLHF PPO (GAE + Batch Whitening + Clipped Policy/Value Loss).
 Supports both --reward_source rm (trained RewardModel) and --reward_source verifier (RLVR).
 """
 
@@ -11,70 +11,53 @@ import random
 
 import torch
 
-from data import TaskItem, build_curriculum_dataset, verify_reward
+from data import TaskItem, build_curriculum_splits, build_preference_pairs, verify_details
 from losses import (
     bradley_terry_loss,
     compute_gae,
-    compute_token_logprobs,
+    compute_token_logprobs_and_entropy,
     k3_kl,
+    logits_to_logprobs_and_entropy,
     ppo_losses,
     whiten,
 )
-from model import ActorCritic, ModernLLM, ModernLLMConfig, RewardModel, load_checkpoint, save_checkpoint
+from model import (
+    ActorCritic,
+    ModernLLM,
+    ModernLLMConfig,
+    RewardModel,
+    build_left_pad_causal_mask,
+    load_checkpoint,
+    save_checkpoint,
+)
+from pipeline import evaluate
 from tokenizer_chat import ByteChatTokenizer
-
-
-def resolve_device(requested: str = "auto") -> str:
-    if requested != "auto":
-        return requested
-    if torch.cuda.is_available():
-        return "cuda"
-    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
+from utils import pad_sequences, resolve_device, set_seed
 
 
 def train_reward_model(
     sft_model: ModernLLM,
     tok: ByteChatTokenizer,
-    items: list[TaskItem],
+    train_items: list[TaskItem],
+    eval_items: list[TaskItem],
     device: str,
-    steps: int = 80,
+    steps: int = 90,
     batch_size: int = 12,
     lr: float = 2e-4,
+    seed: int = 42,
 ) -> RewardModel:
     print(f"\n[Reward Model] Bradley-Terry pairwise training | steps={steps}")
     rm = RewardModel(copy.deepcopy(sft_model)).to(device)
-    pairs: list[tuple[list[int], list[int]]] = []
-    for it in items:
-        wrong = it.gold + random.choice([-10, -2, -1, 1, 2, 10])
-        c_ids, _ = tok.encode_chat([
-            {"role": "user", "content": it.prompt},
-            {"role": "assistant", "content": f"<think>{it.think_trace}</think><answer>{it.gold}</answer>"},
-        ])
-        r_ids, _ = tok.encode_chat([
-            {"role": "user", "content": it.prompt},
-            {"role": "assistant", "content": f"<think>{it.think_trace}</think><answer>{wrong}</answer>"},
-        ])
-        pairs.append((c_ids, r_ids))
-
-    max_len = min(sft_model.cfg.context_length, max(max(len(c), len(r)) for c, r in pairs))
+    train_pairs = build_preference_pairs(tok, train_items, seed=seed, include_format_negatives=True)
+    eval_pairs = build_preference_pairs(tok, eval_items, seed=seed + 1, include_format_negatives=True)
+    max_len = min(sft_model.cfg.context_length, max(max(len(p[0]), len(p[2])) for p in train_pairs))
     opt = torch.optim.AdamW(rm.parameters(), lr=lr, weight_decay=0.01)
-
-    def pack(seqs: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
-        x = torch.full((len(seqs), max_len), tok.pad_id, dtype=torch.long, device=device)
-        lens = torch.zeros(len(seqs), dtype=torch.long, device=device)
-        for i, s in enumerate(seqs):
-            L = min(len(s), max_len)
-            x[i, :L] = torch.tensor(s[:L], dtype=torch.long, device=device)
-            lens[i] = L
-        return x, lens
 
     rm.train()
     for step in range(1, steps + 1):
-        batch = random.choices(pairs, k=batch_size)
-        cx, clens = pack([b[0] for b in batch])
-        rx, rlens = pack([b[1] for b in batch])
+        batch = random.choices(train_pairs, k=batch_size)
+        cx, _, clens = pad_sequences([b[0] for b in batch], pad_id=tok.pad_id, device=device, max_len=max_len)
+        rx, _, rlens = pad_sequences([b[2] for b in batch], pad_id=tok.pad_id, device=device, max_len=max_len)
         rc = rm(cx, clens)
         rr = rm(rx, rlens)
         loss = bradley_terry_loss(rc, rr)
@@ -84,9 +67,15 @@ def train_reward_model(
         torch.nn.utils.clip_grad_norm_(rm.parameters(), 1.0)
         opt.step()
 
-        if step % 20 == 0 or step == steps:
-            acc = (rc > rr).float().mean().item()
-            print(f"  step {step:3d}/{steps} | bt_loss={loss.item():.4f} | pref_acc={acc:.2f}")
+        if step % 30 == 0 or step == steps:
+            train_acc = (rc > rr).float().mean().item()
+            with torch.no_grad():
+                rm.eval()
+                ecx, _, ecl = pad_sequences([b[0] for b in eval_pairs], pad_id=tok.pad_id, device=device, max_len=max_len)
+                erx, _, erl = pad_sequences([b[2] for b in eval_pairs], pad_id=tok.pad_id, device=device, max_len=max_len)
+                val_acc = (rm(ecx, ecl) > rm(erx, erl)).float().mean().item()
+                rm.train()
+            print(f"  step {step:3d}/{steps} | bt_loss={loss.item():.4f} | train_acc={train_acc:.2f} | val_acc={val_acc:.2f}")
     return rm
 
 
@@ -98,13 +87,14 @@ def run_ppo(
     reward_source: str = "rm",
     rm: RewardModel | None = None,
     iterations: int = 30,
-    batch_prompts: int = 6,
+    batch_prompts: int = 8,
     ppo_epochs: int = 2,
-    max_new_tokens: int = 48,
+    max_new_tokens: int = 56,
+    rollout_temp: float = 0.9,
     kl_coef: float = 0.04,
-    lr: float = 5e-5,
+    lr: float = 4e-5,
 ) -> ModernLLM:
-    print(f"\n[PPO] reward_source={reward_source} | iters={iterations}, ppo_epochs={ppo_epochs}")
+    print(f"\n[PPO] reward_source={reward_source} | iters={iterations}, B={batch_prompts}, ppo_epochs={ppo_epochs}")
     ref_model = copy.deepcopy(sft_model).to(device).eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
@@ -118,58 +108,74 @@ def run_ppo(
             tok.encode_chat([{"role": "user", "content": item.prompt}], add_generation_prompt=True)[0]
             for item in batch_items
         ]
-        # Length-bucket by running each prompt's rollout cleanly (P varies slightly across digits)
-        rollouts = []
-        mean_rew = 0.0
-        for item, p_ids in zip(batch_items, prompt_seqs):
-            p_t = torch.tensor([p_ids], dtype=torch.long, device=device)
+        # Left-pad prompts so the entire batch rolls out in a single vectorized pass
+        p_t, p_mask, p_lens = pad_sequences(prompt_seqs, pad_id=tok.pad_id, device=device, left_pad=True)
+        P_pad = p_t.size(1)
+
+        with torch.no_grad():
             seqs, full_mask, _ = ac.backbone.generate_with_logprobs(
-                p_t, max_new_tokens=max_new_tokens, eos_id=tok.eos_id, pad_id=tok.pad_id, temperature=0.9
+                p_t, max_new_tokens=max_new_tokens, eos_id=tok.eos_id, pad_id=tok.pad_id,
+                temperature=rollout_temp, prompt_mask=p_mask,
             )
-            P = len(p_ids)
-            text = tok.decode(seqs[0, P:].tolist())
-            with torch.no_grad():
-                old_logp, resp_mask = compute_token_logprobs(ac, seqs, full_mask)
-                ref_logp, _ = compute_token_logprobs(ref_model, seqs, full_mask)
-                _, vals = ac(seqs)
-                v_cur = vals[:, :-1]
-                v_nxt = vals[:, 1:]
+            seq_valid = torch.cat([p_mask, full_mask[:, P_pad:]], dim=1)
+            pos_ids = (seq_valid.long().cumsum(dim=1) - 1).clamp(min=0)
+            attn_mask = build_left_pad_causal_mask(seq_valid)
 
+            ac_logits, vals = ac(seqs, position_ids=pos_ids, attn_mask=attn_mask)
+            old_logp, _, resp_mask = logits_to_logprobs_and_entropy(ac_logits, seqs, full_mask, temperature=rollout_temp)
+            ref_logp, _, _ = compute_token_logprobs_and_entropy(
+                ref_model, seqs, full_mask, temperature=rollout_temp, position_ids=pos_ids, attn_mask=attn_mask
+            )
+            v_cur = vals[:, :-1]
+            v_nxt = vals[:, 1:]
+
+            rewards = -kl_coef * k3_kl(old_logp, ref_logp) * resp_mask.float()
+            correct_cnt = 0
+            raw_rews: list[float] = []
+            for b, item in enumerate(batch_items):
+                text = tok.decode(seqs[b, P_pad:].tolist())
+                det = verify_details(text, item.gold)
+                correct_cnt += int(det["correct"] > 0.5)
                 if reward_source == "rm" and rm is not None:
-                    seq_len = torch.tensor([int(P + full_mask[0, P:].sum().item())], device=device)
-                    r_scalar = float(rm(seqs, seq_len).item())
+                    real_toks = torch.cat([
+                        seqs[b, P_pad - int(p_lens[b].item()) : P_pad],
+                        seqs[b, P_pad : P_pad + int(full_mask[b, P_pad:].sum().item())],
+                    ]).unsqueeze(0)
+                    r_scalar = float(rm(real_toks).item())
                 else:
-                    r_scalar = verify_reward(text, item.gold)
-                mean_rew += r_scalar
+                    r_scalar = det["total"]
+                raw_rews.append(r_scalar)
+                if resp_mask[b].any():
+                    last_idx = int(resp_mask[b].nonzero(as_tuple=False)[-1].item())
+                    rewards[b, last_idx] += r_scalar
 
-                # Per-action reward = -kl_coef * kl + terminal task reward on last response token
-                kl = k3_kl(old_logp, ref_logp)
-                rewards = -kl_coef * kl * resp_mask.float()
-                last_idx = int(resp_mask[0].nonzero(as_tuple=False)[-1].item()) if resp_mask[0].any() else 0
-                rewards[0, last_idx] += r_scalar
-
-                adv, ret = compute_gae(rewards, v_cur, v_nxt, resp_mask)
-                adv = whiten(adv, resp_mask)
-            rollouts.append((seqs, full_mask, resp_mask, old_logp, v_cur, adv, ret))
+            # Batch-level GAE and batch-level advantage whitening across all B trajectories
+            adv, ret = compute_gae(rewards, v_cur, v_nxt, resp_mask)
+            adv = whiten(adv, resp_mask)
 
         ac.train()
-        agg_loss, agg_clip = 0.0, 0.0
+        agg_loss, agg_clip, agg_vf, agg_ent = 0.0, 0.0, 0.0, 0.0
         for _ in range(ppo_epochs):
+            new_logits, new_vals = ac(seqs, position_ids=pos_ids, attn_mask=attn_mask)
+            new_logp, tok_ent, _ = logits_to_logprobs_and_entropy(new_logits, seqs, full_mask, temperature=rollout_temp)
+            loss, stats = ppo_losses(
+                new_logp, old_logp, adv, new_vals[:, :-1], v_cur, ret, resp_mask, entropy=tok_ent
+            )
             opt.zero_grad(set_to_none=True)
-            for seqs, full_mask, resp_mask, old_logp, old_v, adv, ret in rollouts:
-                _, new_vals = ac(seqs)
-                new_logp, _ = compute_token_logprobs(ac, seqs, full_mask)
-                loss, stats = ppo_losses(
-                    new_logp, old_logp, adv, new_vals[:, :-1], old_v, ret, resp_mask
-                )
-                (loss / len(rollouts)).backward()
-                agg_loss += loss.item() / (ppo_epochs * len(rollouts))
-                agg_clip += stats["clipfrac"] / (ppo_epochs * len(rollouts))
+            loss.backward()
             torch.nn.utils.clip_grad_norm_(ac.parameters(), 1.0)
             opt.step()
+            agg_loss += loss.item() / ppo_epochs
+            agg_clip += stats["clipfrac"] / ppo_epochs
+            agg_vf += stats["vf_loss"] / ppo_epochs
+            agg_ent += stats["entropy"] / ppo_epochs
 
         if it % 10 == 0 or it == iterations:
-            print(f"  iter {it:3d}/{iterations} | reward={mean_rew / batch_prompts:.3f} | loss={agg_loss:.4f} | clipfrac={agg_clip:.3f}")
+            print(
+                f"  iter {it:3d}/{iterations} | reward={sum(raw_rews) / batch_prompts:.3f} | "
+                f"pass={correct_cnt / batch_prompts:.1%} | vf={agg_vf:.4f} | "
+                f"loss={agg_loss:.4f} | clip={agg_clip:.3f} | ent={agg_ent:.3f}"
+            )
 
     return ac.backbone
 
@@ -181,22 +187,27 @@ def main() -> None:
     parser.add_argument("--reward_source", default="rm", choices=["rm", "verifier"])
     parser.add_argument("--device", default="auto")
     parser.add_argument("--iterations", type=int, default=30)
+    parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
+    set_seed(args.seed)
     device = resolve_device(args.device)
     tok = ByteChatTokenizer()
-    levels = build_curriculum_dataset(n_per_level=150, seed=42)
-    items = levels[1] + levels[2]
+    train_by_lvl, eval_by_lvl = build_curriculum_splits(n_per_level=200, eval_per_level=30, seed=args.seed)
+    train_items = train_by_lvl[1] + train_by_lvl[2]
+    eval_items = eval_by_lvl[1] + eval_by_lvl[2]
 
     try:
         sft_model, _ = load_checkpoint(args.sft_ckpt, device=device)
         print(f"Loaded SFT checkpoint from {args.sft_ckpt}")
     except FileNotFoundError:
         print(f"{args.sft_ckpt} not found; initializing fresh demo model (run pipeline.py first for trained SFT).")
-        sft_model = ModernLLM(ModernLLMConfig(vocab_size=tok.vocab_size, context_length=192)).to(device)
+        sft_model = ModernLLM(ModernLLMConfig(vocab_size=tok.vocab_size, context_length=256)).to(device)
 
-    rm = train_reward_model(sft_model, tok, items, device=device) if args.reward_source == "rm" else None
-    ppo_model = run_ppo(sft_model, tok, items, device=device, reward_source=args.reward_source, rm=rm, iterations=args.iterations)
+    evaluate(sft_model, tok, eval_items, device, "Pre-PPO")
+    rm = train_reward_model(sft_model, tok, train_items, eval_items, device=device, seed=args.seed) if args.reward_source == "rm" else None
+    ppo_model = run_ppo(sft_model, tok, train_items, device=device, reward_source=args.reward_source, rm=rm, iterations=args.iterations)
+    evaluate(ppo_model, tok, eval_items, device, "Post-PPO")
     save_checkpoint(ppo_model, args.out_ckpt, stage="ppo")
     print(f"Saved PPO checkpoint -> {args.out_ckpt}")
 

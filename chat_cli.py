@@ -1,7 +1,7 @@
 """
 Week 4 Inference CLI:
-Load any stage checkpoint (base / sft / simpo / dpo / ppo / grpo / distill) and run
-single-prompt generation or interactive REPL with /think vs /no_think mode switching.
+Load any stage checkpoint (base / sft / simpo / dpo / ppo / dapo / grpo / distill / agent_rl)
+and run single-prompt generation or multi-turn interactive REPL with /think vs /no_think mode switching.
 """
 
 from __future__ import annotations
@@ -12,32 +12,24 @@ import torch
 
 from model import load_checkpoint
 from tokenizer_chat import ByteChatTokenizer
-
-
-def resolve_device(requested: str = "auto") -> str:
-    if requested != "auto":
-        return requested
-    if torch.cuda.is_available():
-        return "cuda"
-    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
+from utils import resolve_device
 
 
 def generate_reply(
     model,
     tok: ByteChatTokenizer,
-    prompt: str,
+    messages: list[dict[str, str]],
     device: str,
     enable_thinking: bool,
     max_new_tokens: int,
     temperature: float,
     top_k: int | None,
     top_p: float | None,
+    min_p: float | None,
     greedy: bool,
 ) -> str:
     p_ids, _ = tok.encode_chat(
-        [{"role": "user", "content": prompt}],
+        messages,
         add_generation_prompt=True,
         enable_thinking=enable_thinking,
     )
@@ -50,6 +42,7 @@ def generate_reply(
         temperature=temperature,
         top_k=top_k,
         top_p=top_p,
+        min_p=min_p,
         greedy=greedy,
     )
     return tok.decode(seqs[0, len(p_ids) :].tolist(), skip_special_tokens=False)
@@ -64,6 +57,7 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--top_k", type=int, default=40)
     parser.add_argument("--top_p", type=float, default=0.9)
+    parser.add_argument("--min_p", type=float, default=0.05)
     parser.add_argument("--greedy", action="store_true")
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
@@ -75,12 +69,13 @@ def main() -> None:
 
     if args.prompt:
         print(generate_reply(
-            model, tok, args.prompt, device, not args.no_think,
-            args.max_new_tokens, args.temperature, args.top_k, args.top_p, args.greedy,
+            model, tok, [{"role": "user", "content": args.prompt}], device, not args.no_think,
+            args.max_new_tokens, args.temperature, args.top_k, args.top_p, args.min_p, args.greedy,
         ))
         return
 
-    print("Interactive mode (prefix '/no_think ' to disable thinking, 'quit' to exit)")
+    print("Interactive mode (prefix '/no_think ' or '/think ', '/reset' to clear history, 'quit' to exit)")
+    history: list[dict[str, str]] = []
     while True:
         try:
             user_in = input("\nUser> ").strip()
@@ -88,6 +83,10 @@ def main() -> None:
             break
         if not user_in or user_in.lower() in {"quit", "exit"}:
             break
+        if user_in == "/reset":
+            history.clear()
+            print("History cleared.")
+            continue
         think = not args.no_think
         if user_in.startswith("/no_think "):
             think = False
@@ -95,10 +94,12 @@ def main() -> None:
         elif user_in.startswith("/think "):
             think = True
             user_in = user_in[len("/think "):]
+        history.append({"role": "user", "content": user_in})
         reply = generate_reply(
-            model, tok, user_in, device, think,
-            args.max_new_tokens, args.temperature, args.top_k, args.top_p, args.greedy,
+            model, tok, history, device, think,
+            args.max_new_tokens, args.temperature, args.top_k, args.top_p, args.min_p, args.greedy,
         )
+        history.append({"role": "assistant", "content": reply.removesuffix("<|im_end|>")})
         print(f"Assistant> {reply}")
 
 

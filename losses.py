@@ -1,11 +1,11 @@
 """
 Industrial Post-Training Losses (Pure PyTorch, fp32 log-prob hygiene):
 1. SFT: Prompt-masked next-token Cross-Entropy
-2. Preference Alignment: DPO, IPO, SimPO, ORPO, KTO
+2. Preference Alignment: DPO (+ optional SFT/NLL anchor), IPO, SimPO (+ optional SFT/NLL anchor), ORPO, KTO
 3. Reward Modeling: Bradley-Terry pairwise loss
-4. Classic RLHF: PPO (GAE + clipped policy/value loss)
+4. Classic RLHF: PPO (GAE + batch whitening + clipped policy/value loss + entropy)
 5. RLVR / Reasoning RL: GRPO, Dr. GRPO, DAPO, GSPO, CISPO + Schulman k3 KL
-6. Knowledge Distillation: Teacher-Student KL + Ground-Truth CE
+6. Knowledge Distillation: Teacher-Student Masked Forward KL / Reverse KL / Generalized JSD + Ground-Truth CE
 """
 
 from __future__ import annotations
@@ -20,33 +20,73 @@ LossAgg = Literal["token-mean", "seq-mean-token-mean", "seq-mean-token-sum-norm"
 RatioLevel = Literal["token", "sequence"]
 
 
+def logits_to_logprobs_and_entropy(
+    logits: torch.Tensor,
+    sequences: torch.Tensor,
+    response_mask: torch.Tensor,
+    temperature: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Convert raw model logits (B, T, V) into masked fp32 token log-probs and Shannon entropy."""
+    scaled = logits[:, :-1, :].float() / max(temperature, 1e-6)
+    targets = sequences[:, 1:]
+    action_mask = response_mask[:, 1:].bool()
+    log_probs = F.log_softmax(scaled, dim=-1)
+    tok_logp = log_probs.gather(2, targets.unsqueeze(-1)).squeeze(-1)
+    probs = log_probs.exp()
+    tok_entropy = -(probs * log_probs).sum(dim=-1)
+    m_f = action_mask.float()
+    return tok_logp * m_f, tok_entropy * m_f, action_mask
+
+
+def compute_token_logprobs_and_entropy(
+    model: torch.nn.Module,
+    sequences: torch.Tensor,
+    response_mask: torch.Tensor,
+    temperature: float = 1.0,
+    position_ids: torch.Tensor | None = None,
+    attn_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Compute per-token fp32 log-probs and Shannon entropy on shifted action positions t -> t+1.
+    Always runs log_softmax in fp32 to prevent bf16/fp16 subtraction drift.
+    Returns (token_logps, token_entropy, action_mask) each of shape (B, T-1).
+    """
+    kwargs = {}
+    if position_ids is not None:
+        kwargs["position_ids"] = position_ids
+    if attn_mask is not None:
+        kwargs["attn_mask"] = attn_mask
+    out = model(sequences, **kwargs)
+    logits = out[0] if isinstance(out, tuple) else out
+    return logits_to_logprobs_and_entropy(logits, sequences, response_mask, temperature=temperature)
+
+
 def compute_token_logprobs(
     model: torch.nn.Module,
     sequences: torch.Tensor,
     response_mask: torch.Tensor,
     temperature: float = 1.0,
+    position_ids: torch.Tensor | None = None,
+    attn_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Compute per-token fp32 log-probs on shifted action positions t -> t+1.
-    Always runs log_softmax in fp32 to prevent bf16/fp16 subtraction drift.
     Returns (token_logps, action_mask) of shape (B, T-1).
     """
-    out = model(sequences)
-    logits = (out[0] if isinstance(out, tuple) else out)[:, :-1, :].float() / max(temperature, 1e-6)
-    targets = sequences[:, 1:]
-    action_mask = response_mask[:, 1:].bool()
-    log_probs = F.log_softmax(logits, dim=-1)
-    tok_logp = log_probs.gather(2, targets.unsqueeze(-1)).squeeze(-1)
-    return tok_logp * action_mask.float(), action_mask
+    tok_logp, _, action_mask = compute_token_logprobs_and_entropy(
+        model, sequences, response_mask, temperature=temperature, position_ids=position_ids, attn_mask=attn_mask
+    )
+    return tok_logp, action_mask
 
 
 def sequence_logprobs(
     model: torch.nn.Module,
     sequences: torch.Tensor,
     response_mask: torch.Tensor,
+    temperature: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return (summed_response_logps, response_token_counts) of shape (B,)."""
-    tok_logp, mask = compute_token_logprobs(model, sequences, response_mask)
+    tok_logp, mask = compute_token_logprobs(model, sequences, response_mask, temperature=temperature)
     return tok_logp.sum(dim=1), mask.sum(dim=1).float()
 
 
@@ -79,13 +119,21 @@ def dpo_loss(
     ref_rejected_logp: torch.Tensor,
     beta: float = 0.1,
     label_smoothing: float = 0.0,
+    chosen_len: torch.Tensor | None = None,
+    sft_coef: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Standard / Conservative DPO loss on summed response log-probs."""
+    """
+    Standard / Conservative DPO loss on summed response log-probs.
+    Optional RPO/Llama-3 style NLL anchor (`sft_coef > 0`) prevents likelihood displacement on chosen.
+    """
     logits = beta * ((pi_chosen_logp - pi_rejected_logp) - (ref_chosen_logp - ref_rejected_logp))
     if label_smoothing > 0.0:
         loss = (-(1.0 - label_smoothing) * F.logsigmoid(logits) - label_smoothing * F.logsigmoid(-logits)).mean()
     else:
         loss = -F.logsigmoid(logits).mean()
+    if sft_coef > 0.0:
+        denom = chosen_len.clamp(min=1.0) if chosen_len is not None else 1.0
+        loss = loss + sft_coef * (-pi_chosen_logp / denom).mean()
     chosen_rew = (beta * (pi_chosen_logp - ref_chosen_logp)).detach()
     rejected_rew = (beta * (pi_rejected_logp - ref_rejected_logp)).detach()
     return loss, chosen_rew, rejected_rew
@@ -116,11 +164,19 @@ def simpo_loss(
     rejected_len: torch.Tensor,
     beta: float = 2.0,
     gamma: float = 0.5,
+    sft_coef: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Reference-free SimPO: length-normalized average log-prob + target margin gamma."""
-    chosen_rew = beta * pi_chosen_logp / chosen_len.clamp(min=1.0)
-    rejected_rew = beta * pi_rejected_logp / rejected_len.clamp(min=1.0)
+    """
+    Reference-free SimPO: length-normalized average log-prob + target margin gamma.
+    Optional `sft_coef > 0` adds chosen NLL anchoring to counter likelihood displacement.
+    """
+    c_mean = pi_chosen_logp / chosen_len.clamp(min=1.0)
+    r_mean = pi_rejected_logp / rejected_len.clamp(min=1.0)
+    chosen_rew = beta * c_mean
+    rejected_rew = beta * r_mean
     loss = -F.logsigmoid(chosen_rew - rejected_rew - gamma).mean()
+    if sft_coef > 0.0:
+        loss = loss + sft_coef * (-c_mean).mean()
     return loss, chosen_rew.detach(), rejected_rew.detach()
 
 
@@ -150,17 +206,20 @@ def kto_loss(
     ref_chosen_logp: torch.Tensor,
     ref_rejected_logp: torch.Tensor,
     beta: float = 0.1,
+    desirable_weight: float = 1.0,
+    undesirable_weight: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """KTO (Kahneman-Tversky Optimization) with detached batch KL baseline."""
     c_ratio = pi_chosen_logp - ref_chosen_logp
     r_ratio = pi_rejected_logp - ref_rejected_logp
     kl = torch.cat([c_ratio, r_ratio]).mean().clamp(min=0.0).detach()
-    loss = (1.0 - torch.sigmoid(beta * (c_ratio - kl))).mean() + (1.0 - torch.sigmoid(beta * (kl - r_ratio))).mean()
-    return loss, (beta * c_ratio).detach(), (beta * r_ratio).detach()
+    loss_d = desirable_weight * (1.0 - torch.sigmoid(beta * (c_ratio - kl))).mean()
+    loss_u = undesirable_weight * (1.0 - torch.sigmoid(beta * (kl - r_ratio))).mean()
+    return loss_d + loss_u, (beta * c_ratio).detach(), (beta * r_ratio).detach()
 
 
 # ---------------------------------------------------------------------------
-# Classic RLHF: PPO (GAE + Clipped Policy & Value Losses)
+# Classic RLHF: PPO (GAE + Batch Whitening + Clipped Policy & Value Losses)
 # ---------------------------------------------------------------------------
 
 def compute_gae(
@@ -186,6 +245,7 @@ def compute_gae(
 
 
 def whiten(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Zero-mean unit-variance normalization across all active masked tokens in a batch."""
     m = mask.float()
     denom = m.sum().clamp(min=1.0)
     mean = (x * m).sum() / denom
@@ -203,20 +263,35 @@ def ppo_losses(
     mask: torch.Tensor,
     clip: float = 0.2,
     vf_coef: float = 0.5,
+    entropy: torch.Tensor | None = None,
+    entropy_coef: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     m = mask.float()
     denom = m.sum().clamp(min=1.0)
-    ratio = torch.exp(new_logp - old_logp)
+    log_ratio = new_logp - old_logp
+    ratio = torch.exp(log_ratio)
     surr = torch.min(ratio * advantages, torch.clamp(ratio, 1.0 - clip, 1.0 + clip) * advantages)
     policy_loss = -(surr * m).sum() / denom
 
     v_clip = old_values + torch.clamp(new_values - old_values, -clip, clip)
     vf_loss = 0.5 * (torch.max((new_values - returns) ** 2, (v_clip - returns) ** 2) * m).sum() / denom
     clipfrac = ((((ratio - 1.0).abs() > clip).float()) * m).sum() / denom
-    return policy_loss + vf_coef * vf_loss, {
+    approx_kl = (0.5 * (log_ratio ** 2) * m).sum() / denom
+
+    total = policy_loss + vf_coef * vf_loss
+    ent_val = 0.0
+    if entropy is not None:
+        ent_mean = (entropy * m).sum() / denom
+        ent_val = float(ent_mean.item())
+        if entropy_coef > 0.0:
+            total = total - entropy_coef * ent_mean
+
+    return total, {
         "policy_loss": float(policy_loss.item()),
         "vf_loss": float(vf_loss.item()),
         "clipfrac": float(clipfrac.item()),
+        "approx_kl": float(approx_kl.item()),
+        "entropy": ent_val,
     }
 
 
@@ -253,6 +328,8 @@ def grpo_loss(
     ratio_level: RatioLevel = "token",
     use_cispo: bool = False,
     max_len: int | None = None,
+    entropy: torch.Tensor | None = None,
+    entropy_coef: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """
     Unified GRPO / Dr. GRPO / DAPO / GSPO / CISPO objective:
@@ -260,7 +337,7 @@ def grpo_loss(
     - Dr. GRPO: adv_norm="none", loss_agg="seq-mean-token-sum-norm"
     - DAPO:     clip_high=0.28,  kl_coef=0.0, loss_agg="token-mean", + dynamic group filtering
     - GSPO:     ratio_level="sequence", clip=3e-4, clip_high=4e-4
-    - CISPO:    use_cispo=True (clipped detached IS weight * advantage * new_logp, MiniMind-3 style)
+    - CISPO:    use_cispo=True (clipped detached IS weight * advantage * new_logp, MiniMax-M1 style)
     """
     high = clip if clip_high is None else clip_high
     m = resp_mask.float()
@@ -280,10 +357,10 @@ def grpo_loss(
         ratio = torch.exp(new_logp - old_logp)
         adv = advantages[:, None]
         if use_cispo:
-            # MiniMind-3 CISPO: clip importance weight from above & detach, multiply by logp
-            clamped_w = torch.clamp(ratio, max=1.0 + high).detach()
+            # MiniMax-M1 CISPO: stop-grad clamped importance weight in [1 - clip, 1 + clip_high] * A * log pi
+            clamped_w = torch.clamp(ratio, min=max(0.0, 1.0 - clip), max=1.0 + high).detach()
             surr = clamped_w * adv * new_logp
-            clipfrac = ((ratio > 1.0 + high).float() * m).sum() / m.sum().clamp(min=1.0)
+            clipfrac = (((ratio < max(0.0, 1.0 - clip)) | (ratio > 1.0 + high)).float() * m).sum() / m.sum().clamp(min=1.0)
         else:
             surr = torch.min(ratio * adv, torch.clamp(ratio, 1.0 - clip, 1.0 + high) * adv)
             clipfrac = (((ratio < 1.0 - clip) | (ratio > 1.0 + high)).float() * m).sum() / m.sum().clamp(min=1.0)
@@ -301,12 +378,19 @@ def grpo_loss(
         else:
             raise ValueError(f"Unknown loss_agg: {loss_agg}")
 
+    ent_val = 0.0
+    if entropy is not None:
+        ent_mean = (entropy * m).sum() / m.sum().clamp(min=1.0)
+        ent_val = float(ent_mean.item())
+        if entropy_coef > 0.0:
+            loss = loss - entropy_coef * ent_mean
+
     mean_kl = (kl * m).sum() / m.sum().clamp(min=1.0)
-    return loss, {"kl": float(mean_kl.item()), "clipfrac": float(clipfrac.item())}
+    return loss, {"kl": float(mean_kl.item()), "clipfrac": float(clipfrac.item()), "entropy": ent_val}
 
 
 # ---------------------------------------------------------------------------
-# Knowledge Distillation (Week 2/3: MiniMind-3 style Teacher -> Student)
+# Knowledge Distillation (Teacher -> Student Forward/Reverse KL & JSD)
 # ---------------------------------------------------------------------------
 
 def distillation_loss(

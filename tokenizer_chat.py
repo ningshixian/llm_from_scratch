@@ -1,8 +1,8 @@
 """
 Zero-dependency Byte-Level Tokenizer + Industrial Chat Template (Qwen3 / SmolLM3 / MiniMind-3 style):
 - Supports arbitrary UTF-8 (English + Chinese) via 256 byte tokens + atomic special tokens.
-- Supports dual-mode reasoning (/think vs /no_think) and tool-call markers.
-- Produces exact per-token loss_mask (1 only on assistant output + <|im_end|>, 0 on prompts).
+- Supports dual-mode reasoning (/think vs /no_think) and atomic tool-call / tool-response markers.
+- Produces exact per-token loss_mask (1 only on assistant output + <|im_end|>, 0 on prompts & tool obs).
 """
 
 from __future__ import annotations
@@ -22,6 +22,8 @@ SPECIAL_TOKENS = [
     "</answer>",
     "<tool_call>",
     "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
 ]
 
 
@@ -36,6 +38,14 @@ class ByteChatTokenizer:
         self.bos_id = self.special_to_id["<|bos|>"]
         self.im_start_id = self.special_to_id["<|im_start|>"]
         self.eos_id = self.special_to_id["<|im_end|>"]
+        self.think_start_id = self.special_to_id["<think>"]
+        self.think_end_id = self.special_to_id["</think>"]
+        self.answer_start_id = self.special_to_id["<answer>"]
+        self.answer_end_id = self.special_to_id["</answer>"]
+        self.tool_start_id = self.special_to_id["<tool_call>"]
+        self.tool_end_id = self.special_to_id["</tool_call>"]
+        self.tool_resp_start_id = self.special_to_id["<tool_response>"]
+        self.tool_resp_end_id = self.special_to_id["</tool_response>"]
 
         escaped = sorted((re.escape(t) for t in SPECIAL_TOKENS), key=len, reverse=True)
         self._split_re = re.compile(f"({'|'.join(escaped)})")
@@ -74,12 +84,13 @@ class ByteChatTokenizer:
         self,
         messages: list[dict[str, str]],
         add_generation_prompt: bool = False,
-        enable_thinking: bool = True,
+        enable_thinking: bool | None = True,
     ) -> tuple[list[int], list[int]]:
         """
         Qwen3 / SmolLM3 style ChatML:
             <|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n<think>...</think>...<|im_end|>\n
         Returns (token_ids, loss_mask) where loss_mask=1 ONLY on assistant content + <|im_end|>.
+        When enable_thinking is None, add_generation_prompt ends right after '<|im_start|>assistant\n'.
         """
         ids: list[int] = []
         mask: list[int] = []
@@ -101,7 +112,12 @@ class ByteChatTokenizer:
             mask.extend([0] * len(nl_ids))
 
         if add_generation_prompt:
-            cue = "<|im_start|>assistant\n" + ("<think>" if enable_thinking else "<think></think>")
+            if enable_thinking is None:
+                cue = "<|im_start|>assistant\n"
+            elif enable_thinking:
+                cue = "<|im_start|>assistant\n<think>"
+            else:
+                cue = "<|im_start|>assistant\n<think></think>"
             cue_ids = self.encode(cue)
             ids.extend(cue_ids)
             mask.extend([0] * len(cue_ids))

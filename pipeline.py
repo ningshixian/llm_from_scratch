@@ -1,8 +1,10 @@
 """
 End-to-End Modern LLM + Post-Training Pipeline:
-  Pretrain (Muon/AdamW + WSD/Cosine) -> Dual-Mode SFT (Packed / LoRA)
-  -> Preference Alignment (SimPO / DPO / IPO / ORPO / KTO)
-  -> RLVR (GRPO / Dr. GRPO / DAPO / GSPO / CISPO with Curriculum) -> Save Checkpoints & Eval
+  Pretrain (Muon/AdamW + WSD/Cosine + 4D Packing)
+  -> Dual-Mode SFT (4D Packed or Padded, Full or LoRA/RSLoRA)
+  -> Preference Alignment (SimPO / DPO / IPO / ORPO / KTO + optional NLL anchor)
+  -> RLVR (GRPO / Dr. GRPO / DAPO / GSPO / CISPO with Curriculum & Temperature Consistency)
+  -> Save Checkpoints & Structured JSONL Metrics
 
 Runs natively on Apple Silicon (MPS), CUDA, or CPU.
 """
@@ -11,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import random
 from pathlib import Path
 
@@ -18,16 +21,18 @@ import torch
 
 from data import (
     TaskItem,
-    build_curriculum_dataset,
+    build_curriculum_splits,
     build_packing_mask,
+    build_preference_pairs,
     build_sft_examples,
     extract_answer,
     load_jsonl_tasks,
     pack_sft_with_positions,
-    verify_reward,
+    verify_details,
 )
 from losses import (
     compute_token_logprobs,
+    compute_token_logprobs_and_entropy,
     dpo_loss,
     grpo_loss,
     group_advantages,
@@ -38,28 +43,14 @@ from losses import (
     sft_loss,
     simpo_loss,
 )
-from model import ModernLLM, ModernLLMConfig, apply_lora, merge_lora, save_checkpoint
+from model import ModernLLM, ModernLLMConfig, apply_lora, count_parameters, merge_lora, save_checkpoint
 from optim import apply_lr_schedule, build_optimizer
 from tokenizer_chat import ByteChatTokenizer
-
-
-def resolve_device(requested: str = "auto") -> str:
-    if requested != "auto":
-        return requested
-    if torch.cuda.is_available():
-        return "cuda"
-    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
-
-
-def set_seed(seed: int) -> None:
-    random.seed(seed)
-    torch.manual_seed(seed)
+from utils import pad_sequences, resolve_device, set_seed
 
 
 # ---------------------------------------------------------------------------
-# Stage 0: Base Pretraining
+# Stage 0: Base Pretraining (4D Packed Docs + Muon/WSD)
 # ---------------------------------------------------------------------------
 
 def run_pretrain(
@@ -67,28 +58,33 @@ def run_pretrain(
     tok: ByteChatTokenizer,
     items: list[TaskItem],
     device: str,
-    steps: int = 120,
-    batch_size: int = 16,
-    lr: float = 1e-3,
+    steps: int = 160,
+    batch_size: int = 12,
+    lr: float = 1.2e-3,
     optimizer_kind: str = "muon",
     lr_schedule: str = "wsd",
 ) -> None:
     print(f"\n[Stage 0: Base Pretrain] steps={steps}, opt={optimizer_kind}, sched={lr_schedule}, device={device}")
-    corpus = [tok.encode(f"Math note: {it.think_trace}. Result is {it.gold}.<|im_end|>\n") for it in items]
-    max_len = max(len(x) for x in corpus)
+    docs: list[tuple[list[int], list[int]]] = []
+    for it in items:
+        ids = tok.encode(f"Math note: {it.prompt} -> {it.think_trace}. Result is {it.gold}.<|im_end|>\n")
+        docs.append((ids, [1] * len(ids)))
+
+    packed_x, packed_m, packed_pos, packed_doc = pack_sft_with_positions(
+        docs, context_length=model.cfg.context_length, pad_id=tok.pad_id
+    )
+    n_rows = packed_x.size(0)
     opt = build_optimizer(model, kind=optimizer_kind, lr=lr, weight_decay=0.01)  # type: ignore[arg-type]
     model.train()
 
     for step in range(1, steps + 1):
         apply_lr_schedule(opt, step, steps, lr, schedule=lr_schedule)  # type: ignore[arg-type]
-        batch = random.choices(corpus, k=batch_size)
-        x = torch.full((batch_size, max_len), tok.pad_id, dtype=torch.long, device=device)
-        m = torch.zeros((batch_size, max_len), dtype=torch.float32, device=device)
-        for i, seq in enumerate(batch):
-            x[i, : len(seq)] = torch.tensor(seq, dtype=torch.long, device=device)
-            m[i, : len(seq)] = 1.0
+        idx = torch.randint(0, n_rows, (min(batch_size, n_rows),))
+        x, m = packed_x[idx].to(device), packed_m[idx].to(device)
+        pos = packed_pos[idx].to(device)
+        attn_mask = build_packing_mask(packed_doc[idx].to(device))
 
-        loss = sft_loss(model(x), x, m) + model.moe_aux_loss()
+        loss = sft_loss(model(x, position_ids=pos, attn_mask=attn_mask), x, m) + model.moe_aux_loss()
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -99,7 +95,7 @@ def run_pretrain(
 
 
 # ---------------------------------------------------------------------------
-# Stage 1: Dual-Mode SFT (Packed or Padded, Full or LoRA)
+# Stage 1: Dual-Mode SFT (4D Packed or Padded, Full or LoRA/RSLoRA)
 # ---------------------------------------------------------------------------
 
 def run_sft(
@@ -107,17 +103,18 @@ def run_sft(
     tok: ByteChatTokenizer,
     items: list[TaskItem],
     device: str,
-    steps: int = 150,
+    steps: int = 220,
     batch_size: int = 12,
-    lr: float = 5e-4,
+    lr: float = 8e-4,
     use_packing: bool = True,
     lora_rank: int = 0,
+    rslora: bool = False,
 ) -> ModernLLM:
-    mode_tag = f"LoRA(r={lora_rank})" if lora_rank > 0 else "Full"
+    mode_tag = f"{'RSLoRA' if rslora else 'LoRA'}(r={lora_rank})" if lora_rank > 0 else "Full"
     print(f"\n[Stage 1: Dual-Mode SFT ({mode_tag}, packing={use_packing})] steps={steps}")
     if lora_rank > 0:
-        trainable = apply_lora(model, rank=lora_rank, alpha=float(lora_rank * 2))
-        total = sum(p.numel() for p in model.parameters())
+        apply_lora(model, rank=lora_rank, alpha=float(lora_rank * 2), rslora=rslora)
+        total, trainable = count_parameters(model)
         print(f"  LoRA trainable params: {trainable:,} / {total:,} ({trainable / total:.1%})")
 
     examples = build_sft_examples(tok, items, dual_mode=True)
@@ -130,6 +127,7 @@ def run_sft(
         )
         n_rows = packed_x.size(0)
         for step in range(1, steps + 1):
+            apply_lr_schedule(opt, step, steps, lr, schedule="cosine")
             idx = torch.randint(0, n_rows, (min(batch_size, n_rows),))
             x, m = packed_x[idx].to(device), packed_m[idx].to(device)
             pos = packed_pos[idx].to(device)
@@ -139,24 +137,23 @@ def run_sft(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-            if step % 50 == 0 or step == steps:
+            if step % 55 == 0 or step == steps:
                 print(f"  step {step:3d}/{steps} | sft_loss={loss.item():.4f}")
     else:
         max_len = min(model.cfg.context_length, max(len(ids) for ids, _ in examples))
         for step in range(1, steps + 1):
+            apply_lr_schedule(opt, step, steps, lr, schedule="cosine")
             batch = random.choices(examples, k=batch_size)
-            x = torch.full((batch_size, max_len), tok.pad_id, dtype=torch.long, device=device)
-            m = torch.zeros((batch_size, max_len), dtype=torch.float32, device=device)
-            for i, (ids, mask) in enumerate(batch):
-                L = min(len(ids), max_len)
-                x[i, :L] = torch.tensor(ids[:L], dtype=torch.long, device=device)
-                m[i, :L] = torch.tensor(mask[:L], dtype=torch.float32, device=device)
-            loss = sft_loss(model(x), x, m) + model.moe_aux_loss()
+            x, m_bool, _ = pad_sequences(
+                [b[0] for b in batch], pad_id=tok.pad_id, device=device,
+                masks=[b[1] for b in batch], max_len=max_len,
+            )
+            loss = sft_loss(model(x), x, m_bool.float()) + model.moe_aux_loss()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-            if step % 50 == 0 or step == steps:
+            if step % 55 == 0 or step == steps:
                 print(f"  step {step:3d}/{steps} | sft_loss={loss.item():.4f}")
 
     return merge_lora(model) if lora_rank > 0 else model
@@ -174,9 +171,11 @@ def run_preference_alignment(
     algo: str = "simpo",
     steps: int = 80,
     batch_size: int = 12,
-    lr: float = 1e-4,
+    lr: float = 8e-5,
+    sft_coef: float = 0.15,
+    seed: int = 42,
 ) -> None:
-    print(f"\n[Stage 2: Preference Alignment ({algo.upper()})] steps={steps}")
+    print(f"\n[Stage 2: Preference Alignment ({algo.upper()}, sft_coef={sft_coef})] steps={steps}")
     needs_ref = algo in {"dpo", "ipo", "kto"}
     ref_model = None
     if needs_ref:
@@ -184,37 +183,16 @@ def run_preference_alignment(
         for p in ref_model.parameters():
             p.requires_grad_(False)
 
-    pairs: list[tuple[list[int], list[int], list[int], list[int]]] = []
-    for it in items:
-        wrong = it.gold + random.choice([-10, -1, 1, 10])
-        c_ids, c_mask = tok.encode_chat([
-            {"role": "user", "content": it.prompt},
-            {"role": "assistant", "content": f"<think>{it.think_trace}</think><answer>{it.gold}</answer>"},
-        ])
-        r_ids, r_mask = tok.encode_chat([
-            {"role": "user", "content": it.prompt},
-            {"role": "assistant", "content": f"<think>{it.think_trace}</think><answer>{wrong}</answer>"},
-        ])
-        pairs.append((c_ids, c_mask, r_ids, r_mask))
-
+    pairs = build_preference_pairs(tok, items, seed=seed, include_format_negatives=False)
     max_len = min(model.cfg.context_length, max(max(len(p[0]), len(p[2])) for p in pairs))
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     model.train()
 
-    def pack_batch(seqs_masks: list[tuple[list[int], list[int]]]) -> tuple[torch.Tensor, torch.Tensor]:
-        B = len(seqs_masks)
-        x = torch.full((B, max_len), tok.pad_id, dtype=torch.long, device=device)
-        m = torch.zeros((B, max_len), dtype=torch.bool, device=device)
-        for i, (ids, mask) in enumerate(seqs_masks):
-            L = min(len(ids), max_len)
-            x[i, :L] = torch.tensor(ids[:L], dtype=torch.long, device=device)
-            m[i, :L] = torch.tensor(mask[:L], dtype=torch.bool, device=device)
-        return x, m
-
     for step in range(1, steps + 1):
+        apply_lr_schedule(opt, step, steps, lr, schedule="cosine")
         batch = random.choices(pairs, k=batch_size)
-        cx, cm = pack_batch([(p[0], p[1]) for p in batch])
-        rx, rm = pack_batch([(p[2], p[3]) for p in batch])
+        cx, cm, _ = pad_sequences([p[0] for p in batch], pad_id=tok.pad_id, device=device, masks=[p[1] for p in batch], max_len=max_len)
+        rx, rm, _ = pad_sequences([p[2] for p in batch], pad_id=tok.pad_id, device=device, masks=[p[3] for p in batch], max_len=max_len)
 
         pi_c, c_len = sequence_logprobs(model, cx, cm)
         pi_r, r_len = sequence_logprobs(model, rx, rm)
@@ -225,18 +203,22 @@ def run_preference_alignment(
                 ref_c, _ = sequence_logprobs(ref_model, cx, cm)
                 ref_r, _ = sequence_logprobs(ref_model, rx, rm)
             if algo == "dpo":
-                loss, c_rew, r_rew = dpo_loss(pi_c, pi_r, ref_c, ref_r, beta=0.1, label_smoothing=0.05)
+                loss, c_rew, r_rew = dpo_loss(
+                    pi_c, pi_r, ref_c, ref_r, beta=0.1, label_smoothing=0.05,
+                    chosen_len=c_len, sft_coef=sft_coef,
+                )
             elif algo == "ipo":
                 loss, c_rew, r_rew = ipo_loss(pi_c, pi_r, ref_c, ref_r, c_len, r_len, beta=0.1)
             else:
                 loss, c_rew, r_rew = kto_loss(pi_c, pi_r, ref_c, ref_r, beta=0.1)
         elif algo == "simpo":
-            loss, c_rew, r_rew = simpo_loss(pi_c, pi_r, c_len, r_len, beta=2.0, gamma=0.5)
+            loss, c_rew, r_rew = simpo_loss(pi_c, pi_r, c_len, r_len, beta=2.0, gamma=0.5, sft_coef=sft_coef)
         elif algo == "orpo":
-            loss, c_rew, r_rew = orpo_loss(pi_c, pi_r, c_len, r_len, orpo_lambda=1.0)
+            loss, c_rew, r_rew = orpo_loss(pi_c, pi_r, c_len, r_len, orpo_lambda=0.5)
         else:
             raise ValueError(f"Unknown pref_algo: {algo}")
 
+        loss = loss + 0.1 * model.moe_aux_loss()
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -261,12 +243,13 @@ def run_grpo(
     iterations: int = 40,
     prompts_per_iter: int = 4,
     group_size: int = 6,
-    max_new_tokens: int = 48,
+    max_new_tokens: int = 56,
     mu_iterations: int = 2,
     max_resample: int = 2,
+    rollout_temp: float = 0.9,
     lr: float = 5e-5,
 ) -> None:
-    print(f"\n[Stage 3: RLVR ({variant.upper()})] iters={iterations}, G={group_size}, mu={mu_iterations}")
+    print(f"\n[Stage 3: RLVR ({variant.upper()})] iters={iterations}, G={group_size}, mu={mu_iterations}, T={rollout_temp}")
     ref_model = copy.deepcopy(model).to(device).eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
@@ -296,7 +279,8 @@ def run_grpo(
 
     for it in range(1, iterations + 1):
         pool = curriculum_pools[1] if it <= warm_end else (curriculum_pools[2] if it <= mid_end else curriculum_pools[3])
-        total_reward, informative, total_kl, total_clip = 0.0, 0, 0.0, 0.0
+        sum_reward, sum_correct, n_attempts = 0.0, 0.0, 0
+        informative, total_kl, total_clip, total_ent = 0, 0.0, 0.0, 0.0
         rollouts: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
 
         for _ in range(prompts_per_iter):
@@ -306,21 +290,25 @@ def run_grpo(
                 p_ids, _ = tok.encode_chat([{"role": "user", "content": item.prompt}], add_generation_prompt=True, enable_thinking=True)
                 prompt_t = torch.tensor([p_ids], dtype=torch.long, device=device).repeat(group_size, 1)
                 seqs, full_mask, _ = model.generate_with_logprobs(
-                    prompt_t, max_new_tokens=max_new_tokens, eos_id=tok.eos_id, pad_id=tok.pad_id, temperature=0.9
+                    prompt_t, max_new_tokens=max_new_tokens, eos_id=tok.eos_id, pad_id=tok.pad_id, temperature=rollout_temp
                 )
                 P = prompt_t.size(1)
                 texts = [tok.decode(seqs[g, P:].tolist()) for g in range(group_size)]
-                rewards = torch.tensor([verify_reward(t, item.gold) for t in texts], dtype=torch.float32, device=device)
+                details = [verify_details(t, item.gold) for t in texts]
+                rewards = torch.tensor([d["total"] for d in details], dtype=torch.float32, device=device)
 
-                total_reward += rewards.mean().item()
+                sum_reward += rewards.mean().item()
+                sum_correct += sum(d["correct"] for d in details) / group_size
+                n_attempts += 1
+
                 has_spread = rewards.std(unbiased=False).item() > 1e-6
                 if filter_groups and not has_spread:
                     continue
                 informative += int(has_spread)
                 adv = group_advantages(rewards, group_size, scale=adv_norm)  # type: ignore[arg-type]
                 with torch.no_grad():
-                    old_logp, resp_mask = compute_token_logprobs(model, seqs, full_mask)
-                    ref_logp, _ = compute_token_logprobs(ref_model, seqs, full_mask)
+                    old_logp, resp_mask = compute_token_logprobs(model, seqs, full_mask, temperature=rollout_temp)
+                    ref_logp, _ = compute_token_logprobs(ref_model, seqs, full_mask, temperature=rollout_temp)
                 rollouts.append((seqs, full_mask, resp_mask, old_logp, ref_logp, adv))
                 break
 
@@ -329,58 +317,87 @@ def run_grpo(
             for _ in range(mu_iterations):
                 opt.zero_grad(set_to_none=True)
                 for seqs, full_mask, resp_mask, old_logp, ref_logp, adv in rollouts:
-                    new_logp, _ = compute_token_logprobs(model, seqs, full_mask)
+                    new_logp, tok_ent, _ = compute_token_logprobs_and_entropy(model, seqs, full_mask, temperature=rollout_temp)
                     loss, stats = grpo_loss(
                         new_logp, old_logp, ref_logp, adv, resp_mask,
                         clip=clip, clip_high=clip_high, kl_coef=kl_coef,
-                        loss_agg=loss_agg, ratio_level=ratio_level, use_cispo=use_cispo, max_len=max_new_tokens,  # type: ignore[arg-type]
+                        loss_agg=loss_agg, ratio_level=ratio_level, use_cispo=use_cispo,  # type: ignore[arg-type]
+                        max_len=max_new_tokens, entropy=tok_ent,
                     )
+                    loss = loss + 0.05 * model.moe_aux_loss()
                     (loss / len(rollouts)).backward()
                     total_kl += stats["kl"] / (len(rollouts) * mu_iterations)
                     total_clip += stats["clipfrac"] / (len(rollouts) * mu_iterations)
+                    total_ent += stats["entropy"] / (len(rollouts) * mu_iterations)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
 
         if it % 10 == 0 or it == iterations:
+            avg_rew = sum_reward / max(n_attempts, 1)
+            avg_pass = sum_correct / max(n_attempts, 1)
             print(
                 f"  iter {it:3d}/{iterations} (L{pool[0].level}) | "
-                f"reward={total_reward / max(prompts_per_iter, 1):.3f} | "
-                f"informative={informative}/{prompts_per_iter} | kl={total_kl:.4f} | clip={total_clip:.3f}"
+                f"reward={avg_rew:.3f} | pass={avg_pass:.1%} | info={informative}/{prompts_per_iter} | "
+                f"kl={total_kl:.4f} | clip={total_clip:.3f} | ent={total_ent:.3f}"
             )
 
 
 @torch.no_grad()
-def evaluate(model: ModernLLM, tok: ByteChatTokenizer, eval_items: list[TaskItem], device: str, label: str) -> float:
+def evaluate(
+    model: ModernLLM,
+    tok: ByteChatTokenizer,
+    eval_items: list[TaskItem],
+    device: str,
+    label: str,
+    enable_thinking: bool = True,
+) -> dict[str, float]:
     model.eval()
     correct, formatted = 0, 0
+    lvl_ok: dict[int, int] = {1: 0, 2: 0, 3: 0}
+    lvl_n: dict[int, int] = {1: 0, 2: 0, 3: 0}
+
     for it in eval_items:
-        p_ids, _ = tok.encode_chat([{"role": "user", "content": it.prompt}], add_generation_prompt=True, enable_thinking=True)
+        p_ids, _ = tok.encode_chat(
+            [{"role": "user", "content": it.prompt}],
+            add_generation_prompt=True,
+            enable_thinking=enable_thinking,
+        )
         prompt_t = torch.tensor([p_ids], dtype=torch.long, device=device)
         seqs, _, _ = model.generate_with_logprobs(
-            prompt_t, max_new_tokens=56, eos_id=tok.eos_id, pad_id=tok.pad_id, greedy=True
+            prompt_t, max_new_tokens=64, eos_id=tok.eos_id, pad_id=tok.pad_id, greedy=True
         )
         out = tok.decode(seqs[0, len(p_ids) :].tolist())
-        if extract_answer(out) == it.gold:
-            correct += 1
+        ok = extract_answer(out) == it.gold
+        correct += int(ok)
+        lvl_ok[it.level] = lvl_ok.get(it.level, 0) + int(ok)
+        lvl_n[it.level] = lvl_n.get(it.level, 0) + 1
         if "<answer>" in out and "</answer>" in out:
             formatted += 1
-    acc = correct / len(eval_items)
-    print(f"[Eval: {label:10s}] greedy_acc={acc:.2%} ({correct}/{len(eval_items)}) | format_rate={formatted / len(eval_items):.2%}")
-    return acc
+
+    n = max(len(eval_items), 1)
+    acc = correct / n
+    fmt = formatted / n
+    lvl_str = " ".join(f"L{k}={lvl_ok[k] / max(lvl_n[k], 1):.0%}" for k in sorted(lvl_n) if lvl_n[k] > 0)
+    print(f"[Eval: {label:10s}] greedy_acc={acc:.2%} ({correct}/{len(eval_items)}) [{lvl_str}] | format={fmt:.2%}")
+    return {"acc": acc, "format_rate": fmt, **{f"L{k}": lvl_ok[k] / max(lvl_n[k], 1) for k in sorted(lvl_n) if lvl_n[k] > 0}}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Modern LLM Post-Training End-to-End Lab")
     parser.add_argument("--device", default="auto", help="auto | mps | cuda | cpu")
     parser.add_argument("--optimizer", default="muon", choices=["adamw", "muon"])
-    parser.add_argument("--lr_schedule", default="wsd", choices=["cosine", "wsd"])
+    parser.add_argument("--lr_schedule", default="wsd", choices=["cosine", "wsd", "constant"])
     parser.add_argument("--lora_rank", type=int, default=0, help=">0 enables LoRA during SFT")
+    parser.add_argument("--rslora", action="store_true", help="Use alpha/sqrt(r) scaling in LoRA")
     parser.add_argument("--no_packing", action="store_true")
     parser.add_argument("--n_experts", type=int, default=0, help=">0 enables Sparse MoE")
+    parser.add_argument("--n_shared_experts", type=int, default=0, help="DeepSeek-style shared MoE experts")
     parser.add_argument("--pref_algo", default="simpo", choices=["simpo", "dpo", "ipo", "orpo", "kto"])
+    parser.add_argument("--pref_sft_coef", type=float, default=0.15, help="NLL anchor coef for SimPO/DPO")
     parser.add_argument("--rl_variant", default="dapo", choices=["grpo", "dr_grpo", "dapo", "gspo", "cispo"])
     parser.add_argument("--jsonl_path", default="", help="Optional external JSONL dataset path")
     parser.add_argument("--ckpt_dir", default="checkpoints")
+    parser.add_argument("--metrics_path", default="logs/pipeline_metrics.jsonl")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -388,10 +405,18 @@ def main() -> None:
     device = resolve_device(args.device)
     tok = ByteChatTokenizer()
     cfg = ModernLLMConfig(
-        vocab_size=tok.vocab_size, context_length=192, n_embed=192, n_head=6, n_kv_head=2, n_layers=4, n_experts=args.n_experts
+        vocab_size=tok.vocab_size,
+        context_length=256,
+        n_embed=192,
+        n_head=6,
+        n_kv_head=2,
+        n_layers=4,
+        n_experts=args.n_experts,
+        n_shared_experts=args.n_shared_experts,
     )
     model = ModernLLM(cfg).to(device)
-    print(f"Initialized ModernLLM ({sum(p.numel() for p in model.parameters()) / 1e6:.2f}M params) on device={device}")
+    total_p, _ = count_parameters(model)
+    print(f"Initialized ModernLLM ({total_p / 1e6:.2f}M params) on device={device}")
 
     if args.jsonl_path:
         all_items = load_jsonl_tasks(args.jsonl_path)
@@ -399,30 +424,39 @@ def main() -> None:
         train_items, eval_items = all_items[:split], all_items[split:]
         curriculum = {1: train_items, 2: train_items, 3: train_items}
     else:
-        levels = build_curriculum_dataset(n_per_level=160, seed=args.seed)
-        train_items = levels[1][:130] + levels[2][:130] + levels[3][:130]
-        eval_items = levels[1][130:] + levels[2][130:] + levels[3][130:]
-        curriculum = {1: levels[1][:130], 2: levels[2][:130], 3: levels[3][:130]}
+        train_by_lvl, eval_by_lvl = build_curriculum_splits(n_per_level=200, eval_per_level=30, seed=args.seed)
+        train_items = train_by_lvl[1] + train_by_lvl[2] + train_by_lvl[3]
+        eval_items = eval_by_lvl[1] + eval_by_lvl[2] + eval_by_lvl[3]
+        curriculum = train_by_lvl
 
     ckpt_dir = Path(args.ckpt_dir)
+    metrics_rows: list[dict] = []
+
     run_pretrain(model, tok, train_items, device=device, optimizer_kind=args.optimizer, lr_schedule=args.lr_schedule)
     save_checkpoint(model, ckpt_dir / "base.pt", stage="base")
-    evaluate(model, tok, eval_items, device, "Base")
+    metrics_rows.append({"stage": "base", **evaluate(model, tok, eval_items, device, "Base")})
 
     model = run_sft(
-        model, tok, train_items, device=device, use_packing=(not args.no_packing), lora_rank=args.lora_rank
+        model, tok, train_items, device=device,
+        use_packing=(not args.no_packing), lora_rank=args.lora_rank, rslora=args.rslora,
     )
     sft_name = "sft_lora.pt" if args.lora_rank > 0 else "sft.pt"
     save_checkpoint(model, ckpt_dir / sft_name, stage=sft_name.removesuffix(".pt"))
-    evaluate(model, tok, eval_items, device, sft_name.removesuffix(".pt").upper())
+    metrics_rows.append({"stage": sft_name.removesuffix(".pt"), **evaluate(model, tok, eval_items, device, sft_name.removesuffix(".pt").upper())})
 
-    run_preference_alignment(model, tok, train_items, device=device, algo=args.pref_algo)
+    run_preference_alignment(
+        model, tok, train_items, device=device, algo=args.pref_algo, sft_coef=args.pref_sft_coef, seed=args.seed
+    )
     save_checkpoint(model, ckpt_dir / f"{args.pref_algo}.pt", stage=args.pref_algo)
-    evaluate(model, tok, eval_items, device, args.pref_algo.upper())
+    metrics_rows.append({"stage": args.pref_algo, **evaluate(model, tok, eval_items, device, args.pref_algo.upper())})
 
     run_grpo(model, tok, curriculum, device=device, variant=args.rl_variant)
     save_checkpoint(model, ckpt_dir / f"{args.rl_variant}.pt", stage=args.rl_variant)
-    evaluate(model, tok, eval_items, device, args.rl_variant.upper())
+    metrics_rows.append({"stage": args.rl_variant, **evaluate(model, tok, eval_items, device, args.rl_variant.upper())})
+
+    metrics_file = Path(args.metrics_path)
+    metrics_file.parent.mkdir(parents=True, exist_ok=True)
+    metrics_file.write_text("".join(json.dumps(r) + "\n" for r in metrics_rows), encoding="utf-8")
 
 
 if __name__ == "__main__":
