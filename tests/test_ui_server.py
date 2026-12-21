@@ -1,0 +1,179 @@
+"""Integration and security tests for the local LLM Interview OS Web UI server."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import pytest
+
+from tools.ui_server import create_server
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+PROGRESS_PATH = REPO_ROOT / "03_drill" / "progress.json"
+SWIGLU_WS = REPO_ROOT / "03_drill" / "workspace" / "swiglu.py"
+
+
+@pytest.fixture()
+def ui_base_url():
+    server = create_server("127.0.0.1", 0)
+    host, port = server.server_address[:2]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://{host}:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
+def _req(url: str, *, method: str = "GET", payload: dict | None = None):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if payload is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, resp.headers.get("Content-Type", ""), resp.read().decode("utf-8")
+    except urllib.error.HTTPError as err:
+        return err.code, err.headers.get("Content-Type", ""), err.read().decode("utf-8")
+
+
+def test_static_assets_served(ui_base_url: str):
+    status, ctype, html = _req(f"{ui_base_url}/")
+    assert status == 200 and "text/html" in ctype and "LLM Interview OS" in html
+
+    status, ctype, css = _req(f"{ui_base_url}/assets/styles.css")
+    assert status == 200 and "text/css" in ctype and "--accent" in css
+
+    status, ctype, js = _req(f"{ui_base_url}/assets/app.js")
+    assert status == 200 and "javascript" in ctype and "switchView" in js
+
+
+def test_catalog_and_file_endpoints(ui_base_url: str):
+    status, _, body = _req(f"{ui_base_url}/api/overview")
+    overview = json.loads(body)
+    assert status == 200
+    assert overview["counts"]["drills_total"] == 15
+    assert overview["counts"]["handbook"] == 8
+
+    status, _, body = _req(f"{ui_base_url}/api/handbook")
+    hb_items = json.loads(body)["items"]
+    assert status == 200 and len(hb_items) == 8
+    hb_path = urllib.parse.quote(hb_items[0]["path"])
+    status, _, body = _req(f"{ui_base_url}/api/handbook/file?path={hb_path}")
+    assert status == 200 and "# " in json.loads(body)["content"]
+
+    status, _, body = _req(f"{ui_base_url}/api/whiteboard")
+    wb_items = json.loads(body)["items"]
+    assert status == 200 and len(wb_items) > 40
+    wb_path = urllib.parse.quote("02_whiteboard/01_primitives/06_bpe_minimal.py")
+    status, _, body = _req(f"{ui_base_url}/api/whiteboard/file?path={wb_path}")
+    wb_file = json.loads(body)
+    assert status == 200 and wb_file["drill_id"] == "bpe" and wb_file["runnable"] is True
+
+    status, _, body = _req(f"{ui_base_url}/api/drills")
+    assert status == 200 and len(json.loads(body)["items"]) == 15
+
+    status, _, body = _req(f"{ui_base_url}/api/drills/rmsnorm")
+    drill = json.loads(body)
+    assert status == 200 and drill["problem"]["id"] == "rmsnorm" and "RMSNorm" in drill["reference_code"]
+
+    status, _, body = _req(f"{ui_base_url}/api/experiments")
+    exp_items = json.loads(body)["items"]
+    assert status == 200 and len(exp_items) == 5
+    exp_path = urllib.parse.quote("04_posttrain_lab/README.md")
+    status, _, body = _req(f"{ui_base_url}/api/experiments/file?path={exp_path}")
+    assert status == 200 and json.loads(body)["editable"] is False
+
+
+def test_path_traversal_and_readonly_protection(ui_base_url: str):
+    bad_paths = [
+        "../pyproject.toml",
+        "01_handbook/../pyproject.toml",
+        "/etc/passwd",
+        "02_whiteboard/01_primitives/01_swiglu.py",
+    ]
+    for p in bad_paths:
+        q = urllib.parse.quote(p)
+        status, _, _ = _req(f"{ui_base_url}/api/handbook/file?path={q}")
+        assert status in (400, 403), f"Expected 400/403 for handbook path {p}, got {status}"
+
+    # Read-only targets cannot be overwritten via /api/experiments/save
+    for target in ("04_posttrain_lab/README.md", "02_whiteboard/01_primitives/01_swiglu.py", "../evil.md"):
+        status, _, _ = _req(
+            f"{ui_base_url}/api/experiments/save",
+            method="POST",
+            payload={"path": target, "content": "hacked"},
+        )
+        assert status in (400, 403), f"Expected 400/403 when saving {target}, got {status}"
+
+    status, _, _ = _req(
+        f"{ui_base_url}/api/whiteboard/run",
+        method="POST",
+        payload={"path": "../tools/drill_cli.py"},
+    )
+    assert status in (400, 403)
+
+
+def test_whiteboard_run_endpoint(ui_base_url: str):
+    status, _, body = _req(
+        f"{ui_base_url}/api/whiteboard/run",
+        method="POST",
+        payload={"path": "02_whiteboard/01_primitives/06_bpe_minimal.py"},
+    )
+    res = json.loads(body)
+    assert status == 200
+    assert res["returncode"] == 0
+    assert "Merges:" in res["stdout"]
+
+
+def test_drill_check_fail_then_pass_and_restore(ui_base_url: str):
+    had_ws = SWIGLU_WS.exists()
+    orig_ws = SWIGLU_WS.read_text(encoding="utf-8") if had_ws else None
+    orig_progress = PROGRESS_PATH.read_text(encoding="utf-8") if PROGRESS_PATH.exists() else None
+
+    try:
+        # 1. Reset to template -> must fail with NotImplementedError
+        status, _, body = _req(f"{ui_base_url}/api/drills/swiglu/reset", method="POST", payload={})
+        assert status == 200 and "NotImplementedError" in json.loads(body)["code"]
+
+        status, _, body = _req(f"{ui_base_url}/api/drills/swiglu/check", method="POST", payload={})
+        fail_res = json.loads(body)
+        assert status == 200 and fail_res["passed"] is False
+        assert "NotImplementedError" in (fail_res["stdout"] + fail_res["stderr"])
+
+        # 2. Submit valid implementation -> must pass
+        valid_code = """import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class SwiGLU_MLP(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int):
+        super().__init__()
+        self.gate_proj = nn.Linear(dim, hidden_dim, bias=False)
+        self.up_proj = nn.Linear(dim, hidden_dim, bias=False)
+        self.down_proj = nn.Linear(hidden_dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+"""
+        status, _, body = _req(
+            f"{ui_base_url}/api/drills/swiglu/check",
+            method="POST",
+            payload={"code": valid_code},
+        )
+        pass_res = json.loads(body)
+        assert status == 200 and pass_res["passed"] is True
+        assert pass_res["drills_passed"] >= 1
+    finally:
+        if had_ws and orig_ws is not None:
+            SWIGLU_WS.write_text(orig_ws, encoding="utf-8")
+        elif SWIGLU_WS.exists():
+            SWIGLU_WS.unlink()
+        if orig_progress is not None:
+            PROGRESS_PATH.write_text(orig_progress, encoding="utf-8")

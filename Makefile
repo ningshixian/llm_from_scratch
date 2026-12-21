@@ -1,4 +1,4 @@
-.PHONY: sync test test-whiteboard test-lab drill-list drill-status
+.PHONY: sync test test-whiteboard test-lab drill-list drill-status ui
 
 sync:
 	uv sync
@@ -17,3 +17,6 @@ drill-list:
 
 drill-status:
 	uv run python -m tools.drill_cli status
+
+ui:
+	uv run python -m tools.ui_server

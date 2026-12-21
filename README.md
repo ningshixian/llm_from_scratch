@@ -50,7 +50,10 @@ uv run python -m tools.drill_cli check rmsnorm # 跑黄金单测并自动记录�
 uv run python -m tools.drill_cli diff rmsnorm  # 对比参考实现
 uv run python -m tools.drill_cli status        # 查看复习进度
 
-# 4. 后训练实验台（4 周消融脚本见 04_posttrain_lab/README.md）
+# 4. 启动本地学习与刷题 Web UI（零额外依赖）
+uv run python -m tools.ui_server              # 或 make ui，默认打开 http://127.0.0.1:8765
+
+# 5. 后训练实验台（4 周消融脚本见 04_posttrain_lab/README.md）
 uv run python 04_posttrain_lab/pipeline.py --device mps
 ```
 
