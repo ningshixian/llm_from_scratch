@@ -53,6 +53,23 @@ def test_static_assets_served(ui_base_url: str):
     status, ctype, js = _req(f"{ui_base_url}/assets/app.js")
     assert status == 200 and "javascript" in ctype and "switchView" in js
 
+    for vendor_asset, expected_ct in (
+        ("vendor/marked.umd.js", "javascript"),
+        ("vendor/katex.min.js", "javascript"),
+        ("vendor/katex.min.css", "text/css"),
+    ):
+        status, ctype, body = _req(f"{ui_base_url}/assets/{vendor_asset}")
+        assert status == 200 and expected_ct in ctype and len(body) > 1000
+
+    # Verify woff2 binary font endpoint and asset traversal protection
+    font_req = urllib.request.Request(f"{ui_base_url}/assets/vendor/fonts/KaTeX_Main-Regular.woff2")
+    with urllib.request.urlopen(font_req, timeout=10) as resp:
+        assert resp.status == 200 and "woff2" in resp.headers.get("Content-Type", "")
+        assert len(resp.read()) > 1000
+
+    status, _, _ = _req(f"{ui_base_url}/assets/../ui_server.py")
+    assert status in (400, 403, 404)
+
 
 def test_catalog_and_file_endpoints(ui_base_url: str):
     status, _, body = _req(f"{ui_base_url}/api/overview")
@@ -64,6 +81,8 @@ def test_catalog_and_file_endpoints(ui_base_url: str):
     status, _, body = _req(f"{ui_base_url}/api/handbook")
     hb_items = json.loads(body)["items"]
     assert status == 200 and len(hb_items) == 8
+    opt_item = next(it for it in hb_items if it["path"].endswith("01_optimizers_summary.md"))
+    assert opt_item["title"] == "优化算法与优化器总结"
     hb_path = urllib.parse.quote(hb_items[0]["path"])
     status, _, body = _req(f"{ui_base_url}/api/handbook/file?path={hb_path}")
     assert status == 200 and "# " in json.loads(body)["content"]
@@ -71,10 +90,23 @@ def test_catalog_and_file_endpoints(ui_base_url: str):
     status, _, body = _req(f"{ui_base_url}/api/whiteboard")
     wb_items = json.loads(body)["items"]
     assert status == 200 and len(wb_items) > 40
+    drill_item = next(it for it in wb_items if it["drill_id"] == "bpe")
+    assert "progress" in drill_item and "has_workspace" in drill_item
+
     wb_path = urllib.parse.quote("02_whiteboard/01_primitives/06_bpe_minimal.py")
     status, _, body = _req(f"{ui_base_url}/api/whiteboard/file?path={wb_path}")
     wb_file = json.loads(body)
     assert status == 200 and wb_file["drill_id"] == "bpe" and wb_file["runnable"] is True
+
+    # Read-only viewing of 04_posttrain_lab/*.py works, non-runnable
+    lab_path = urllib.parse.quote("04_posttrain_lab/model.py")
+    status, _, body = _req(f"{ui_base_url}/api/whiteboard/file?path={lab_path}")
+    lab_file = json.loads(body)
+    assert status == 200 and lab_file["runnable"] is False and lab_file["external_lab"] is True
+
+    # Traversal outside 02_whiteboard and 04_posttrain_lab still blocked
+    status, _, _ = _req(f"{ui_base_url}/api/whiteboard/file?path={urllib.parse.quote('tools/ui_server.py')}")
+    assert status in (400, 403)
 
     status, _, body = _req(f"{ui_base_url}/api/drills")
     assert status == 200 and len(json.loads(body)["items"]) == 15

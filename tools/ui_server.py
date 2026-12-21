@@ -35,14 +35,24 @@ from tools.registry import PROBLEM_MAP, PROBLEMS
 WEB_DIR = REPO_ROOT / "tools" / "web"
 HANDBOOK_DIR = REPO_ROOT / "01_handbook"
 WHITEBOARD_DIR = REPO_ROOT / "02_whiteboard"
-EXPERIMENTS_DIR = REPO_ROOT / "04_posttrain_lab" / "experiments"
-LAB_README_PATH = REPO_ROOT / "04_posttrain_lab" / "README.md"
+POSTTRAIN_DIR = REPO_ROOT / "04_posttrain_lab"
+EXPERIMENTS_DIR = POSTTRAIN_DIR / "experiments"
+LAB_README_PATH = POSTTRAIN_DIR / "README.md"
 
 PROGRESS_LOCK = threading.Lock()
 
 ASSET_TYPES = {
-    "styles.css": "text/css; charset=utf-8",
-    "app.js": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".woff2": "font/woff2",
+    ".woff": "font/woff",
+    ".ttf": "font/ttf",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+}
+
+HANDBOOK_TITLE_OVERRIDES = {
+    "01_handbook/raw_notes/01_optimizers_summary.md": "优化算法与优化器总结",
 }
 
 REF_TO_DRILL_ID = {p.reference_path: p.id for p in PROBLEMS}
@@ -77,12 +87,29 @@ def _resolve_safe(rel_path: str, allowed_root: pathlib.Path, *, suffixes: tuple[
     return candidate
 
 
+def _strip_heading_markup(raw: str) -> str:
+    import re
+    cleaned = re.sub(r"<[^>]+>", "", raw)
+    cleaned = re.sub(r"[*_`]+", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def _extract_title(path: pathlib.Path) -> str:
     try:
-        for line in path.read_text(encoding="utf-8").splitlines()[:40]:
-            stripped = line.strip()
-            if stripped.startswith("# "):
-                return stripped[2:].strip()
+        rel = path.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+        if rel in HANDBOOK_TITLE_OVERRIDES:
+            return HANDBOOK_TITLE_OVERRIDES[rel]
+    except ValueError:
+        pass
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()[:40]
+        for prefix in ("# ", "## "):
+            for line in lines:
+                stripped = line.strip()
+                if stripped.startswith(prefix):
+                    title = _strip_heading_markup(stripped[len(prefix):])
+                    if title:
+                        return title
     except OSError:
         pass
     return path.stem
@@ -112,6 +139,8 @@ def _list_handbook() -> list[dict[str, str]]:
 
 
 def _list_whiteboard() -> list[dict[str, Any]]:
+    with PROGRESS_LOCK:
+        progress = _load_progress()
     items: list[dict[str, Any]] = []
     for p in sorted(WHITEBOARD_DIR.rglob("*")):
         if not p.is_file() or p.name.startswith("."):
@@ -123,11 +152,14 @@ def _list_whiteboard() -> list[dict[str, Any]]:
         rel = p.relative_to(REPO_ROOT).as_posix()
         rel_wb = p.relative_to(WHITEBOARD_DIR)
         domain = rel_wb.parts[0] if len(rel_wb.parts) > 1 else "other"
+        drill_id = REF_TO_DRILL_ID.get(rel)
         items.append({
             "path": rel,
             "domain": domain,
             "name": "/".join(rel_wb.parts[1:]) if len(rel_wb.parts) > 1 else p.name,
-            "drill_id": REF_TO_DRILL_ID.get(rel),
+            "drill_id": drill_id,
+            "has_workspace": bool(drill_id and (WORKSPACE_DIR / f"{drill_id}.py").exists()),
+            "progress": progress.get(drill_id, {}) if drill_id else {},
             "runnable": p.suffix == ".py",
         })
     return items
@@ -191,11 +223,18 @@ class InterviewOSHandler(BaseHTTPRequestHandler):
         # Suppress noisy per-request logs during tests and normal local use.
         return
 
-    def _send_bytes(self, body: bytes, content_type: str, status: int = HTTPStatus.OK) -> None:
+    def _send_bytes(
+        self,
+        body: bytes,
+        content_type: str,
+        status: int = HTTPStatus.OK,
+        *,
+        cache_control: str = "no-store",
+    ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self.end_headers()
         self.wfile.write(body)
 
@@ -237,15 +276,17 @@ class InterviewOSHandler(BaseHTTPRequestHandler):
                 return
 
             if path.startswith("/assets/"):
-                filename = path[len("/assets/"):]
-                if filename not in ASSET_TYPES:
+                subpath = path[len("/assets/"):]
+                asset_file = _resolve_safe(f"tools/web/{subpath}", WEB_DIR, suffixes=tuple(ASSET_TYPES))
+                if not asset_file.is_file():
                     self._send_error("Asset not found", HTTPStatus.NOT_FOUND)
                     return
-                asset_file = WEB_DIR / filename
-                if not asset_file.exists():
-                    self._send_error("Asset not found", HTTPStatus.NOT_FOUND)
-                    return
-                self._send_bytes(asset_file.read_bytes(), ASSET_TYPES[filename])
+                cache = "public, max-age=86400" if subpath.startswith("vendor/") else "no-store"
+                self._send_bytes(
+                    asset_file.read_bytes(),
+                    ASSET_TYPES[asset_file.suffix],
+                    cache_control=cache,
+                )
                 return
 
             if path == "/api/overview":
@@ -287,7 +328,13 @@ class InterviewOSHandler(BaseHTTPRequestHandler):
 
             if path == "/api/whiteboard/file":
                 rel = (qs.get("path") or [""])[0]
-                target = _resolve_safe(rel, WHITEBOARD_DIR, suffixes=(".py", ".md"))
+                is_lab_py = rel.startswith("04_posttrain_lab/")
+                if is_lab_py:
+                    target = _resolve_safe(rel, POSTTRAIN_DIR, suffixes=(".py",))
+                    runnable = False
+                else:
+                    target = _resolve_safe(rel, WHITEBOARD_DIR, suffixes=(".py", ".md"))
+                    runnable = target.suffix == ".py"
                 if not target.is_file():
                     self._send_error("Whiteboard file not found", HTTPStatus.NOT_FOUND)
                     return
@@ -296,7 +343,9 @@ class InterviewOSHandler(BaseHTTPRequestHandler):
                     "path": canonical,
                     "content": target.read_text(encoding="utf-8"),
                     "drill_id": REF_TO_DRILL_ID.get(canonical),
-                    "runnable": target.suffix == ".py",
+                    "runnable": runnable,
+                    "kind": "markdown" if target.suffix == ".md" else "python",
+                    "external_lab": is_lab_py,
                 })
                 return
 
