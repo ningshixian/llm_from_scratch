@@ -1,0 +1,18 @@
+[project]
+name = "llm-interview-os"
+version = "0.1.0"
+description = "Unified LLM Interview OS: structured handbook cards, whiteboard implementations, TorchCode-style drill engine, and end-to-end modern post-training lab."
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "torch>=2.4",
+    "numpy>=1.26",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "04_posttrain_lab/tests"]
+pythonpath = [".", "04_posttrain_lab"]

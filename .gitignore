@@ -310,3 +310,11 @@ logs/
 # Temp folders
 tmp/
 temp/
+
+# Interview OS workspace & checkpoints
+03_drill/workspace/*.py
+04_posttrain_lab/checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.bin
