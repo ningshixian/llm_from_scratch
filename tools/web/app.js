@@ -18,6 +18,7 @@ const state = {
   handbook: [],
   whiteboard: [],
   experiments: [],
+  labFiles: [],
   drillById: new Map(),
   drillRefById: new Map(),
 
@@ -36,6 +37,7 @@ const state = {
   drillRefVisible: false,
 
   activeExpPath: null,
+  activeExpKind: "markdown",
   expSavedContent: "",
   expEditable: false,
   expDirty: false,
@@ -152,8 +154,27 @@ function highlightPythonLines(code) {
   });
 }
 
-function renderCodeViewer(container, code) {
-  const highlighted = highlightPythonLines(code);
+function highlightShellLines(code) {
+  const tokenRe = /(#.*$|"(?:\\.|[^"\\])*"|'[^']*')/g;
+  return String(code || "").split("\n").map((line) => {
+    const out = [];
+    let last = 0;
+    let match;
+    tokenRe.lastIndex = 0;
+    while ((match = tokenRe.exec(line)) !== null) {
+      if (match.index > last) out.push(escapeHtml(line.slice(last, match.index)));
+      const tok = match[0];
+      if (tok.startsWith("#")) out.push(`<span class="tok-com">${escapeHtml(tok)}</span>`);
+      else out.push(`<span class="tok-str">${escapeHtml(tok)}</span>`);
+      last = tokenRe.lastIndex;
+    }
+    if (last < line.length) out.push(escapeHtml(line.slice(last)));
+    return out.join("") || " ";
+  });
+}
+
+function renderCodeViewer(container, code, { lang = "python" } = {}) {
+  const highlighted = lang === "shell" ? highlightShellLines(code) : highlightPythonLines(code);
   const rows = highlighted.map(
     (html, idx) => `<div class="code-line"><span class="code-ln">${idx + 1}</span><span class="code-src">${html}</span></div>`
   );
@@ -442,10 +463,13 @@ function renderSidebar() {
   }
 
   if (state.view === "experiments") {
-    const items = state.experiments.filter(
+    const expItems = state.experiments.filter(
       (it) => !q || `${it.title} ${it.path}`.toLowerCase().includes(q)
     );
-    const rows = items
+    const labItems = state.labFiles.filter(
+      (it) => !q || `${it.title} ${it.path}`.toLowerCase().includes(q)
+    );
+    const expRows = expItems
       .map((it) => {
         const active = it.path === state.activeExpPath ? "is-active" : "";
         const tag = it.editable ? "" : `<span class="nav-status is-muted">只读</span>`;
@@ -459,7 +483,23 @@ function renderSidebar() {
           </button>`;
       })
       .join("");
-    list.innerHTML = `<div class="nav-group"><div class="nav-group-title">实验记录与说明</div>${rows}</div>`;
+    const labRows = labItems
+      .map((it) => {
+        const active = it.path === state.activeExpPath ? "is-active" : "";
+        const badge = it.kind === "shell" ? "SH" : "PY";
+        return `
+          <button type="button" class="nav-item ${active}" data-exp-path="${escapeHtml(it.path)}">
+            <span class="nav-item-main">
+              <span class="nav-item-title">${escapeHtml(it.title)}</span>
+            </span>
+            <span class="nav-status is-muted">${badge}</span>
+          </button>`;
+      })
+      .join("");
+    const html =
+      (expRows ? `<div class="nav-group"><div class="nav-group-title">实验战报与指南</div>${expRows}</div>` : "") +
+      (labRows ? `<div class="nav-group"><div class="nav-group-title">后训练实验台源码</div>${labRows}</div>` : "");
+    list.innerHTML = html || `<div class="sidebar-empty">无匹配文件</div>`;
   }
 }
 
@@ -529,7 +569,7 @@ async function switchView(viewName, { skipAutoLoad = false } = {}) {
   const placeholderMap = {
     handbook: "筛选八股速查卡...",
     whiteboard: "搜索白板文件名或题号...",
-    experiments: "筛选实验战报...",
+    experiments: "筛选实验战报或后训练源码...",
   };
   $("sidebar-filter").placeholder = placeholderMap[viewName] || "筛选...";
   renderSidebar();
@@ -744,18 +784,59 @@ function setExpMode(mode) {
 async function loadExperiment(relPath) {
   const data = await apiGet(`/api/experiments/file?path=${encodeURIComponent(relPath)}`);
   state.activeExpPath = data.path;
+  state.activeExpKind = data.kind || "markdown";
   state.expSavedContent = data.content;
   state.expEditable = Boolean(data.editable);
   state.expDirty = false;
   $("exp-title").textContent = data.title;
-  $("exp-path").textContent = data.path;
+  $("exp-path").textContent = state.activeExpKind === "markdown" ? data.path : `${data.path}（只读）`;
   $("exp-dirty").hidden = true;
-  $("exp-editor").value = data.content;
-  renderMarkdownInto($("exp-preview"), data.content, data.path);
-  $("exp-mode-toggle").hidden = !state.expEditable;
-  $("exp-save-btn").hidden = !state.expEditable;
-  setExpMode("preview");
+
+  if (state.activeExpKind === "markdown") {
+    $("exp-code-wrap").hidden = true;
+    $("exp-preview-wrap").hidden = false;
+    $("exp-editor").value = data.content;
+    renderMarkdownInto($("exp-preview"), data.content, data.path);
+    $("exp-mode-toggle").hidden = !state.expEditable;
+    $("exp-save-btn").hidden = !state.expEditable;
+    setExpMode("preview");
+  } else {
+    $("exp-preview-wrap").hidden = true;
+    $("exp-editor-wrap").hidden = true;
+    $("exp-mode-toggle").hidden = true;
+    $("exp-save-btn").hidden = true;
+    $("exp-code-wrap").hidden = false;
+    renderCodeViewer($("exp-code-viewer"), data.content, { lang: state.activeExpKind });
+    $("exp-code-viewer").scrollTop = 0;
+  }
   renderSidebar();
+}
+
+async function runLabTests() {
+  const btn = $("exp-run-tests-btn");
+  const statusEl = $("exp-output-status");
+  btn.disabled = true;
+  $("exp-output").hidden = false;
+  statusEl.className = "output-status";
+  statusEl.textContent = "正在运行 04_posttrain_lab/tests/test_lab.py ...";
+  $("exp-output-time").textContent = "";
+  $("exp-output-body").textContent = "";
+
+  try {
+    const res = await apiPost("/api/experiments/run-tests", {});
+    const ok = Boolean(res.passed);
+    statusEl.textContent = ok ? "实验台单测全部通过" : `实验台单测未通过 (exit ${res.returncode})`;
+    statusEl.classList.toggle("is-pass", ok);
+    statusEl.classList.toggle("is-fail", !ok);
+    $("exp-output-time").textContent = `${res.duration_ms} ms`;
+    $("exp-output-body").textContent = [res.stdout, res.stderr].filter(Boolean).join("\n").trim() || "(无输出)";
+  } catch (err) {
+    statusEl.textContent = "运行出错";
+    statusEl.classList.add("is-fail");
+    $("exp-output-body").textContent = String(err.message || err);
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function saveExperiment() {
@@ -879,9 +960,12 @@ function wireEvents() {
     if (repoLink) {
       e.preventDefault();
       const target = repoLink.dataset.repoLink;
-      if ((target.startsWith("02_whiteboard/") || target.startsWith("04_posttrain_lab/")) && target.endsWith(".py")) {
+      if (target.startsWith("02_whiteboard/") && target.endsWith(".py")) {
         await switchView("whiteboard", { skipAutoLoad: true });
         await openWhiteboardFile(target, { mode: "read" }).catch((err) => showToast(err.message));
+      } else if (target.startsWith("04_posttrain_lab/") && (target.endsWith(".py") || target.endsWith(".sh"))) {
+        await switchView("experiments", { skipAutoLoad: true });
+        await loadExperiment(target).catch((err) => showToast(err.message));
       } else if (target.startsWith("02_whiteboard/")) {
         await switchView("whiteboard", { skipAutoLoad: true });
         state.wbFilter = "all";
@@ -927,6 +1011,10 @@ function wireEvents() {
   });
 
   // Experiment controls
+  $("exp-run-tests-btn").addEventListener("click", () => runLabTests());
+  $("exp-close-output").addEventListener("click", () => {
+    $("exp-output").hidden = true;
+  });
   document.querySelectorAll("[data-exp-mode]").forEach((b) => {
     b.addEventListener("click", () => setExpMode(b.dataset.expMode));
   });
@@ -976,6 +1064,7 @@ async function init() {
   state.handbook = handbook.items;
   state.whiteboard = whiteboard.items;
   state.experiments = experiments.items;
+  state.labFiles = experiments.lab_files || [];
   updateGlobalProgress();
 
   const rawHash = location.hash.replace("#", "");

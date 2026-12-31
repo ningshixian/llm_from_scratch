@@ -1,6 +1,6 @@
 """默写题: DPO Preference Loss
 公式: L = -log sigmoid(beta * ((log pi(y_w) - log pi(y_l)) - (log ref(y_w) - log ref(y_l))))
-返回: (loss, chosen_reward_mean, rejected_reward_mean)
+返回: (loss, chosen_reward_mean, rejected_reward_mean)，其中隐式奖励为 detach 后的 beta * (log pi - log ref) 均值
 """
 import torch
 import torch.nn.functional as F

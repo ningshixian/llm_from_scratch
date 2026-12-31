@@ -1,4 +1,6 @@
-# Modern LLM Post-Training Lab (`train_from_scratch`)
+# Modern LLM Post-Training Lab (`04_posttrain_lab`)
+
+> 已合入统一仓库 `llm_from_scratch`（原独立仓库 `train_from_scratch` 已合并归档于本目录，旧仓库已删除）。
 
 一个覆盖 **Modern LLM 架构 + 工业界完整后训练流程（4 周实施计划配套代码）** 的纯 PyTorch 实验项目（原生支持 Apple Silicon MPS / CUDA / CPU）：
 
@@ -23,9 +25,13 @@
 ## 快速运行 (macOS Apple Silicon + `uv`)
 
 ```bash
+# 在仓库根目录执行
 uv sync
-uv run pytest                                  # 运行全套单元测试
-uv run python pipeline.py --device mps         # 最小闭环 (Muon+WSD -> Packed SFT -> SimPO -> DAPO)
+uv run pytest 04_posttrain_lab/tests/test_lab.py          # 运行实验台单元测试
+
+# 进入实验台目录运行端到端闭环
+cd 04_posttrain_lab
+uv run python pipeline.py --device mps                   # 最小闭环 (Muon+WSD -> Packed SFT -> SimPO -> DAPO)
 ```
 
 ## 按 4 周计划分阶段运行

@@ -1,6 +1,7 @@
 """默写题: Grouped Query Attention (GQA)
 要求: Q 有 num_heads 个头，K/V 有 num_kv_heads 个头，支持因果掩码与可选 past_key_value。
-输入 x: [B, T, d_model] -> 输出 [B, T, d_model] (或 (out, present_kv))
+缓存格式: past_key_value / present_kv 存未扩展的 [B, num_kv_heads, S, head_dim] 张量，仅在注意力计算前用 repeat_interleave 扩展至 num_heads。
+输入 x: [B, T, d_model] -> 输出 (out [B, T, d_model], present_kv)
 """
 import math
 import torch

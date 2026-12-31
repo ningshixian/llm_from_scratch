@@ -1,7 +1,7 @@
 """默写题: GRPO Loss
 要求:
-  1. compute_group_advantages(rewards [B, G]) -> 组内标准化 [B, G]
-  2. grpo_loss: PPO clip + Schulman k3 KL (exp(ref-theta) - (ref-theta) - 1)，仅对 mask==1 有效 token 求均值。
+  1. compute_group_advantages(rewards) -> 组内标准化，rewards 支持 [B, G]（也可展平 [B*G] 配合 group_size）
+  2. grpo_loss: PPO clip + Schulman k3 KL (exp(ref-theta) - (ref-theta) - 1, beta > 0 时启用)，仅对 mask==1 有效 token 求均值。
 """
 import torch
 

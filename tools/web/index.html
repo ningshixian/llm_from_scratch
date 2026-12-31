@@ -19,7 +19,7 @@
     <nav class="tab-switcher" role="tablist" aria-label="工作区切换">
       <button type="button" class="tab-btn" role="tab" aria-selected="false" data-view="handbook">八股速查</button>
       <button type="button" class="tab-btn is-active" role="tab" aria-selected="true" data-view="whiteboard">白板手撕</button>
-      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-view="experiments">实验战报</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-view="experiments">后训练实验</button>
     </nav>
 
     <div class="topbar-right">
@@ -151,14 +151,15 @@
       </section>
 
       <!-- View 3: Experiments -->
-      <section class="view" id="view-experiments" role="tabpanel" aria-label="实验战报" hidden>
+      <section class="view" id="view-experiments" role="tabpanel" aria-label="后训练实验" hidden>
         <div class="pane-header">
           <div class="pane-title-group">
-            <h1 class="pane-title" id="exp-title">实验战报</h1>
+            <h1 class="pane-title" id="exp-title">后训练实验</h1>
             <span class="pane-meta" id="exp-path"></span>
             <span class="dirty-indicator" id="exp-dirty" hidden>未保存</span>
           </div>
           <div class="pane-actions">
+            <button type="button" class="btn btn-secondary" id="exp-run-tests-btn">运行实验台单测</button>
             <div class="mode-toggle" id="exp-mode-toggle" role="group" aria-label="预览或编辑模式">
               <button type="button" class="mode-btn is-active" data-exp-mode="preview">预览</button>
               <button type="button" class="mode-btn" data-exp-mode="edit">编辑</button>
@@ -176,6 +177,19 @@
             spellcheck="false"
             aria-label="实验战报 Markdown 编辑器"
           ></textarea>
+        </div>
+        <div class="wb-body" id="exp-code-wrap" hidden>
+          <div class="code-viewer code-viewer-dark" id="exp-code-viewer"></div>
+        </div>
+        <div class="output-panel" id="exp-output" hidden>
+          <div class="output-header">
+            <span class="output-status" id="exp-output-status">实验台单测</span>
+            <div class="output-header-right">
+              <span class="output-meta" id="exp-output-time"></span>
+              <button type="button" class="btn btn-ghost btn-compact" id="exp-close-output">收起</button>
+            </div>
+          </div>
+          <pre class="output-body" id="exp-output-body"></pre>
         </div>
       </section>
     </main>

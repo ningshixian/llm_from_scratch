@@ -165,6 +165,56 @@ def _list_whiteboard() -> list[dict[str, Any]]:
     return items
 
 
+LAB_ROOT_ORDER = (
+    "model.py",
+    "losses.py",
+    "data.py",
+    "optim.py",
+    "tokenizer_chat.py",
+    "utils.py",
+    "pipeline.py",
+    "stage_ppo.py",
+    "stage_distill.py",
+    "stage_agent_rl.py",
+    "eval_suite.py",
+    "chat_cli.py",
+)
+_LAB_ORDER_INDEX = {name: idx for idx, name in enumerate(LAB_ROOT_ORDER)}
+_SKIP_PARTS = {"__pycache__", ".pytest_cache", ".venv"}
+
+
+def _list_posttrain_lab() -> list[dict[str, Any]]:
+    items: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
+    if not POSTTRAIN_DIR.exists():
+        return []
+    for p in POSTTRAIN_DIR.rglob("*"):
+        if not p.is_file() or p.name.startswith("."):
+            continue
+        if any(part in _SKIP_PARTS for part in p.parts):
+            continue
+        if p.suffix not in {".py", ".sh"}:
+            continue
+        rel = p.relative_to(REPO_ROOT).as_posix()
+        rel_lab = p.relative_to(POSTTRAIN_DIR)
+        rel_lab_str = rel_lab.as_posix()
+        if len(rel_lab.parts) == 1 and p.suffix == ".py":
+            sort_key = (0, _LAB_ORDER_INDEX.get(p.name, len(LAB_ROOT_ORDER)), rel)
+        elif rel_lab.parts[0] == "tests" and p.suffix == ".py":
+            sort_key = (1, 0, rel)
+        elif rel_lab.parts[0] == "scripts" and p.suffix == ".sh":
+            sort_key = (2, 0, rel)
+        else:
+            sort_key = (3, 0, rel)
+        items.append((sort_key, {
+            "path": rel,
+            "title": rel_lab_str,
+            "kind": "python" if p.suffix == ".py" else "shell",
+            "editable": False,
+        }))
+    items.sort(key=lambda pair: pair[0])
+    return [entry for _, entry in items]
+
+
 def _list_experiments() -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     if EXPERIMENTS_DIR.exists():
@@ -300,6 +350,7 @@ class InterviewOSHandler(BaseHTTPRequestHandler):
                         "drills_total": len(PROBLEMS),
                         "drills_passed": passed,
                         "experiments": len(_list_experiments()),
+                        "posttrain_lab": len(_list_posttrain_lab()),
                     },
                     "progress": progress,
                 })
@@ -396,7 +447,10 @@ class InterviewOSHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/experiments":
-                self._send_json({"items": _list_experiments()})
+                self._send_json({
+                    "items": _list_experiments(),
+                    "lab_files": _list_posttrain_lab(),
+                })
                 return
 
             if path == "/api/experiments/file":
@@ -404,16 +458,26 @@ class InterviewOSHandler(BaseHTTPRequestHandler):
                 if rel == LAB_README_PATH.relative_to(REPO_ROOT).as_posix():
                     target = LAB_README_PATH.resolve()
                     editable = False
-                else:
+                    kind = "markdown"
+                    title = _extract_title(target)
+                elif rel.startswith("04_posttrain_lab/experiments/"):
                     target = _resolve_safe(rel, EXPERIMENTS_DIR, suffixes=(".md",))
                     editable = True
+                    kind = "markdown"
+                    title = _extract_title(target)
+                else:
+                    target = _resolve_safe(rel, POSTTRAIN_DIR, suffixes=(".py", ".sh"))
+                    editable = False
+                    kind = "python" if target.suffix == ".py" else "shell"
+                    title = target.relative_to(POSTTRAIN_DIR).as_posix()
                 if not target.is_file():
                     self._send_error("Experiment file not found", HTTPStatus.NOT_FOUND)
                     return
                 self._send_json({
                     "path": target.relative_to(REPO_ROOT).as_posix(),
-                    "title": _extract_title(target),
+                    "title": title,
                     "content": target.read_text(encoding="utf-8"),
+                    "kind": kind,
                     "editable": editable,
                 })
                 return
@@ -537,6 +601,22 @@ class InterviewOSHandler(BaseHTTPRequestHandler):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content, encoding="utf-8")
                 self._send_json({"ok": True})
+                return
+
+            if path == "/api/experiments/run-tests":
+                test_file = POSTTRAIN_DIR / "tests" / "test_lab.py"
+                if not test_file.is_file():
+                    self._send_error("Post-training lab test file not found", HTTPStatus.NOT_FOUND)
+                    return
+                env = os.environ.copy()
+                env["PYTHONIOENCODING"] = "utf-8"
+                result = _run_subprocess(
+                    [sys.executable, "-m", "pytest", "-q", str(test_file)],
+                    cwd=REPO_ROOT,
+                    env=env,
+                    timeout=45,
+                )
+                self._send_json({"passed": result["returncode"] == 0, **result})
                 return
 
             self._send_error("Not found", HTTPStatus.NOT_FOUND)

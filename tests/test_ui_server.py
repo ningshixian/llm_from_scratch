@@ -77,6 +77,7 @@ def test_catalog_and_file_endpoints(ui_base_url: str):
     assert status == 200
     assert overview["counts"]["drills_total"] == 15
     assert overview["counts"]["handbook"] == 8
+    assert overview["counts"]["posttrain_lab"] >= 15
 
     status, _, body = _req(f"{ui_base_url}/api/handbook")
     hb_items = json.loads(body)["items"]
@@ -116,11 +117,29 @@ def test_catalog_and_file_endpoints(ui_base_url: str):
     assert status == 200 and drill["problem"]["id"] == "rmsnorm" and "RMSNorm" in drill["reference_code"]
 
     status, _, body = _req(f"{ui_base_url}/api/experiments")
-    exp_items = json.loads(body)["items"]
+    exp_payload = json.loads(body)
+    exp_items = exp_payload["items"]
+    lab_files = exp_payload["lab_files"]
     assert status == 200 and len(exp_items) == 5
+    assert len(lab_files) >= 15
+    lab_paths = {it["path"] for it in lab_files}
+    assert "04_posttrain_lab/model.py" in lab_paths
+    assert "04_posttrain_lab/scripts/week1_ablation.sh" in lab_paths
+
     exp_path = urllib.parse.quote("04_posttrain_lab/README.md")
     status, _, body = _req(f"{ui_base_url}/api/experiments/file?path={exp_path}")
-    assert status == 200 and json.loads(body)["editable"] is False
+    exp_readme = json.loads(body)
+    assert status == 200 and exp_readme["editable"] is False and exp_readme["kind"] == "markdown"
+
+    lab_py_path = urllib.parse.quote("04_posttrain_lab/model.py")
+    status, _, body = _req(f"{ui_base_url}/api/experiments/file?path={lab_py_path}")
+    lab_py = json.loads(body)
+    assert status == 200 and lab_py["editable"] is False and lab_py["kind"] == "python" and "class " in lab_py["content"]
+
+    lab_sh_path = urllib.parse.quote("04_posttrain_lab/scripts/week1_ablation.sh")
+    status, _, body = _req(f"{ui_base_url}/api/experiments/file?path={lab_sh_path}")
+    lab_sh = json.loads(body)
+    assert status == 200 and lab_sh["editable"] is False and lab_sh["kind"] == "shell"
 
 
 def test_path_traversal_and_readonly_protection(ui_base_url: str):
@@ -136,7 +155,13 @@ def test_path_traversal_and_readonly_protection(ui_base_url: str):
         assert status in (400, 403), f"Expected 400/403 for handbook path {p}, got {status}"
 
     # Read-only targets cannot be overwritten via /api/experiments/save
-    for target in ("04_posttrain_lab/README.md", "02_whiteboard/01_primitives/01_swiglu.py", "../evil.md"):
+    for target in (
+        "04_posttrain_lab/README.md",
+        "04_posttrain_lab/model.py",
+        "04_posttrain_lab/scripts/week1_ablation.sh",
+        "02_whiteboard/01_primitives/01_swiglu.py",
+        "../evil.md",
+    ):
         status, _, _ = _req(
             f"{ui_base_url}/api/experiments/save",
             method="POST",
@@ -150,6 +175,14 @@ def test_path_traversal_and_readonly_protection(ui_base_url: str):
         payload={"path": "../tools/drill_cli.py"},
     )
     assert status in (400, 403)
+
+
+def test_experiments_run_tests_endpoint(ui_base_url: str):
+    status, _, body = _req(f"{ui_base_url}/api/experiments/run-tests", method="POST", payload={})
+    res = json.loads(body)
+    assert status == 200
+    assert res["passed"] is True
+    assert res["returncode"] == 0
 
 
 def test_whiteboard_run_endpoint(ui_base_url: str):
