@@ -5,12 +5,12 @@ def bleu_score(candidate, references, max_n=4):
     def get_ngrams(tokens, n):
         return Counter([tuple(tokens[i:i+n]) for i in range(len(tokens)-n+1)])
 
-    if not candidate or not references:
+    if not candidate or not references or max_n <= 0:
         return 0.0
 
     c = len(candidate)
     ref_lens = [len(ref) for ref in references]
-    r = min(ref_lens, key=lambda x: abs(x - c))  # 选最接近的参考长度
+    r = min(ref_lens, key=lambda x: (abs(x - c), x))  # 最近参考长度，平局取较短者
     bp = 1.0 if c > r else np.exp(1 - r / c)
 
     score = 0.0

@@ -71,8 +71,8 @@ def train():
 
     # 3. 实例化 t6_transformer.py 所需的超参数
     args = ModelArgs(
-        n_embd=64,       # 词嵌入维度 (需满足 dim % n_heads == 0)
-        n_heads=4,       # 多头注意力头数
+        n_embd=64,       # 词嵌入维度 (需满足 dim % num_heads == 0)
+        num_heads=4,     # 多头注意力头数
         dim=64,          # 隐藏层维度
         dropout=0.1,     # Dropout 概率
         max_len=128,     # 支持的最大序列长度

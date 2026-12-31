@@ -11,5 +11,12 @@ def test_compute_gae_terminal_reset():
     dones = torch.tensor([0.0, 0.0, 1.0])
     adv, ret = mod.compute_gae(rewards, values, dones, gamma=0.9, lam=0.8)
     assert adv.shape == (3,) and ret.shape == (3,)
-    assert torch.allclose(adv[2], torch.tensor(3.0 - 1.5), atol=1e-5)
+    g = 0.9 * 0.8
+    d2 = 3.0 - 1.5
+    d1 = 2.0 + 0.9 * 1.5 - 1.0
+    d0 = 1.0 + 0.9 * 1.0 - 0.5
+    a2 = d2
+    a1 = d1 + g * a2
+    a0 = d0 + g * a1
+    assert torch.allclose(adv, torch.tensor([a0, a1, a2]), atol=1e-5)
     assert torch.allclose(ret, adv + values[:-1], atol=1e-5)

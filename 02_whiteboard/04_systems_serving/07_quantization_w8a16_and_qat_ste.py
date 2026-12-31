@@ -84,10 +84,12 @@ class FakeQuantizerSTE(nn.Module):
             else:
                 self.observed_absmax.mul_(self.momentum).add_(cur * (1.0 - self.momentum))
 
+        if not self.training and self.observed_absmax < 0:
+            raise RuntimeError("FakeQuantizerSTE 尚未校准，请先在 train() 模式下运行至少一次前向")
         absmax = self.observed_absmax.to(device=x.device, dtype=x.dtype).clamp_min(self.eps)
-        scale = self.qmax / absmax
+        scale = absmax / self.qmax  # 与 calc_qparams 口径统一：step size = absmax / qmax
         clipped = torch.clamp(x, -absmax, absmax)
-        dequant = torch.round(clipped * scale) / scale
+        dequant = torch.round(clipped / scale) * scale
         # 核心 STE 技巧：前向返回离散值 dequant，反向梯度按 clipped 恒等传回（范围外被 clamp 截断为 0）
         return clipped + (dequant - clipped).detach()
 

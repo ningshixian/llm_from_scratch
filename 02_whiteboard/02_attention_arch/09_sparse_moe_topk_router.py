@@ -54,7 +54,6 @@ class SparseMoE(nn.Module):
         logits = self.gate(x_flat)                            # [N, E]
         top_k_logits, idx = logits.topk(self.top_k, dim=-1)    # [N, k] Get top-k experts
         w = top_k_logits.softmax(dim=-1)                 # [N, k] 重归一化概率
-        print('token选择的专家 id 是不同的:', idx)
 
         # 2. dispatch
         out = torch.zeros_like(x_flat)   # 全 0 容器
@@ -70,19 +69,21 @@ class SparseMoE(nn.Module):
         return out.view(B, T, d), logits                           # logits 带出去算负载均衡辅助损失
 
 
-class Block(nn.Module):
-    def __init__(self, cfg):
-        super().__init__()
-        self.att = nn.MultiHeadAttention(...)
-        self.smoe = SparseMoE(dim, num_experts, top_k)
-        self.norm1 = nn.LayerNorm(cfg["emb_dim"])
-        self.norm2 = nn.LayerNorm(cfg["emb_dim"])
-        self.drop_shortcut = nn.Dropout(cfg["drop_rate"])
-
-    def forward(self, x):
-        x = x + self.att(self.norm1(x))   # Pre-norm + residual
-        x = x + self.smoe(self.norm2(x))               # Pre-norm + residual
-        return x
+# 接入 Transformer Block 伪代码示意：
+# class Block(nn.Module):
+#     def __init__(self, cfg):
+#         super().__init__()
+#         self.att = MultiHeadAttention(...)
+#         self.smoe = SparseMoE(cfg["emb_dim"], cfg["num_experts"], cfg["top_k"])
+#         self.norm1 = nn.LayerNorm(cfg["emb_dim"])
+#         self.norm2 = nn.LayerNorm(cfg["emb_dim"])
+#         self.drop_shortcut = nn.Dropout(cfg["drop_rate"])
+#
+#     def forward(self, x):
+#         x = x + self.att(self.norm1(x))   # Pre-norm + residual
+#         smoe_out, _aux_logits = self.smoe(self.norm2(x))
+#         x = x + smoe_out                  # Pre-norm + residual
+#         return x
 
 
 if __name__ == "__main__":

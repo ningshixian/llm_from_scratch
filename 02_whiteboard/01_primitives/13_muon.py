@@ -117,8 +117,8 @@ class Muon(torch.optim.Optimizer):
     """
     def __init__(self, params, lr=0.02, momentum=0.95, ns_steps=5, beta2=0.95, weight_decay=0.0):
         defaults = dict(lr=lr, momentum=momentum, ns_steps=ns_steps, beta2=beta2, weight_decay=weight_decay)
-        assert all(p.ndim == 2 for p in params), "Muon expects 2D parameters only"
         params = list(params) # ensure we have a list, not an e.g. (exhaustible) iterator
+        assert all(p.ndim == 2 for p in params), "Muon expects 2D parameters only"
         # Group by shape so we can stack tensors
         shapes = sorted({p.shape for p in params})
         param_groups = []
@@ -160,6 +160,8 @@ class Muon(torch.optim.Optimizer):
             red_dim = -1 if shape[-2] >= shape[-1] else -2 # e.g.: -2
 
             # Stack grads and params
+            if any(p.grad is None for p in params):
+                continue
             stacked_grads = torch.stack([p.grad for p in params]) # (12, 768, 3072)
             stacked_params = torch.stack(params) # (12, 768, 3072)
 
@@ -194,8 +196,8 @@ class DistMuon(torch.optim.Optimizer):
     def __init__(self, params, lr: float = 0.02, momentum: float = 0.95,
                  ns_steps: int = 5, beta2: float = 0.95, weight_decay: float = 0.0):
         defaults = dict(lr=lr, momentum=momentum, ns_steps=ns_steps, beta2=beta2, weight_decay=weight_decay)
-        assert all(p.ndim == 2 for p in params), "Muon expects 2D parameters only"
         params = list(params)
+        assert all(p.ndim == 2 for p in params), "Muon expects 2D parameters only"
         world_size = dist.get_world_size()
         rank = dist.get_rank()
         # Group all parameters by their shape

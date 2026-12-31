@@ -32,7 +32,7 @@ def group_advantages(rewards: torch.Tensor, group_size: int, scale_std: bool = T
 
 def k3_kl(new_logp: torch.Tensor, ref_logp: torch.Tensor) -> torch.Tensor:
     """Schulman 非负无偏 KL 估计：exp(ref - new) - (ref - new) - 1。"""
-    diff = ref_logp - new_logp
+    diff = ref_logp.detach() - new_logp
     return torch.exp(diff) - diff - 1.0
 
 
@@ -50,7 +50,7 @@ def rlvr_loss(
 
     if variant == "gspo":
         tok_cnt = m.sum(dim=-1).clamp(min=1.0)
-        seq_ratio = torch.exp(((new_logp - old_logp) * m).sum(dim=-1) / tok_cnt)
+        seq_ratio = torch.exp(((new_logp - old_logp.detach()) * m).sum(dim=-1) / tok_cnt)
         surr = torch.min(seq_ratio * adv, torch.clamp(seq_ratio, 1.0 - 3e-4, 1.0 + 4e-4) * adv)
         seq_kl = (kl * m).sum(dim=-1) / tok_cnt
         loss = -(surr - 0.02 * seq_kl).mean()

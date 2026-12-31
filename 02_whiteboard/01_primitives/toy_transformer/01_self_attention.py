@@ -25,8 +25,8 @@ class SelfAttention(nn.Module):
         scores = Q @ K.transpose(-2, -1)
 
         # 3. 缩放 (Scaling)
-        # 防止点积过大导致 Softmax 梯度消失
-        scores = scores / (D ** 0.5)
+        # 防止点积过大导致 Softmax 梯度消失（除以 K 的最后一维 d_k，而非输入维度 d_in）
+        scores = scores / (K.size(-1) ** 0.5)
 
         # 4. 归一化 (Softmax)
         attn_weights = F.softmax(scores, dim=-1)

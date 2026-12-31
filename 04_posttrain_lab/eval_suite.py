@@ -19,7 +19,7 @@ import torch
 from data import TaskItem, build_curriculum_splits, extract_answer
 from model import ModernLLM, load_checkpoint
 from tokenizer_chat import ByteChatTokenizer
-from utils import resolve_device
+from utils import resolve_device, set_seed
 
 
 def pass_at_k(n: int, c: int, k: int) -> float:
@@ -112,6 +112,7 @@ def main() -> None:
     args = parser.parse_args()
 
     device = resolve_device(args.device)
+    set_seed(args.seed)
     tok = ByteChatTokenizer()
     _, eval_by_lvl = build_curriculum_splits(n_per_level=200, eval_per_level=30, seed=args.seed)
     eval_items = eval_by_lvl[1] + eval_by_lvl[2] + eval_by_lvl[3]

@@ -6,6 +6,7 @@ Context Parallelism (CP) / Ring Attention 面试裸代码模拟
 2. Ring Attention 机制：各卡保留本地 Q 分片，通过环形拓扑轮流传递 K/V 分片，
    并用 Online Softmax 统计量 (m, l, O_num) 增量合并跨分片注意力，最终归一化 numerator / denominator
 3. 单卡通信发送量：经过 cp_size - 1 轮，每轮发送局部 K/V 分片 2 * (N / cp_size) * D * dtype_bytes
+4. 面试追问（Causal 版）：kv_idx > rank 须直接跳过避免全 -inf 引发 NaN，并用 Zig-Zag 切分均衡各卡负载
 """
 
 import math

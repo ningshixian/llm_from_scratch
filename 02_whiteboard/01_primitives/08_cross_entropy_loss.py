@@ -1,7 +1,7 @@
 import torch
 import torch.nn.functional as F
 
-def ce_loss(predict, target):
+def ce_loss_log_softmax(predict, target):
     """
     Args:
         logits: 模型的未归一化输出 (形状: [batch_size, num_classes])
@@ -22,7 +22,7 @@ def ce_loss(predict, target):
 # pytorch实现
 def ce_loss(logits, targets):
     log_sum_exp = torch.logsumexp(logits, dim=1)  # (B,)
-    true_logits = logits[torch.arange(logits.size(0)), targets]  # (B,)
+    true_logits = logits[torch.arange(logits.size(0), device=logits.device), targets]  # (B,)
     loss = -true_logits + log_sum_exp
     return loss.mean()
 

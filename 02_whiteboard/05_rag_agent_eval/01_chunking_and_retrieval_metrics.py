@@ -6,7 +6,7 @@ RAG 文本分块 (Chunking) 与检索评估指标 (Recall@K / MRR / NDCG@K) 面�
 2. 检索指标：
    - Recall@K = |pred[:K] ∩ gold| / |gold|
    - MRR@K (Mean Reciprocal Rank) = 1 / first_relevant_rank
-   - NDCG@K = DCG@K / IDCG@K，其中 DCG@K = sum_{i=1}^K rel_i / log2(i + 1)
+   - NDCG@K = DCG@K / IDCG@K，其中 DCG@K = sum_{i=1}^K rel_i / log2(i + 1)（线性增益；sklearn/TREC 也常用 2^rel_i - 1）
 """
 
 import math
@@ -34,6 +34,7 @@ def recursive_text_split(
     separators: tuple[str, ...] = ("\n\n", "\n", "。", ". ", " "),
 ) -> list[str]:
     """递归分隔符分块：优先保留语义边界，仅在片段超长时降级到更细分隔符。"""
+    assert chunk_size > overlap >= 0
     if len(text) <= chunk_size:
         return [text] if text else []
 
@@ -78,11 +79,14 @@ def mrr_at_k(retrieved: list[int], relevant: set[int], k: int) -> float:
 
 
 def ndcg_at_k(retrieved: list[int], relevance_scores: dict[int, float], k: int) -> float:
-    """计算 NDCG@K，支持二值或分级相关性分数。"""
-    dcg = sum(
-        relevance_scores.get(doc_id, 0.0) / math.log2(rank + 1)
-        for rank, doc_id in enumerate(retrieved[:k], start=1)
-    )
+    """计算 NDCG@K，支持二值或分级相关性分数（对 retrieved[:k] 去重防止重复 ID 使 NDCG > 1）。"""
+    seen = set()
+    dcg = 0.0
+    for rank, doc_id in enumerate(retrieved[:k], start=1):
+        if doc_id in seen:
+            continue
+        seen.add(doc_id)
+        dcg += relevance_scores.get(doc_id, 0.0) / math.log2(rank + 1)
     ideal_rels = sorted(relevance_scores.values(), reverse=True)[:k]
     idcg = sum(rel / math.log2(rank + 1) for rank, rel in enumerate(ideal_rels, start=1))
     return dcg / idcg if idcg > 0 else 0.0

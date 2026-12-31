@@ -74,13 +74,14 @@ def ppo_update_step(
     c2: float = 0.01   # 熵正则化系数 (鼓励探索)
 ) -> dict:
     """单个 Batch 的 PPO 优化计算"""
-    # 优势归一化（降低方差）
-    advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+    # 优势归一化（降低方差，unbiased=False 防止 B=1 时 NaN）
+    advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
 
     # 计算新策略的分布
     logits, values = model(states)  # logits: [batch_size, action_dim]
     log_probs = F.log_softmax(logits, dim=-1)   # log(π(a|s)), 形状: [batch_size, action_dim]
-    new_log_probs = log_probs.gather(dim=-1, index=actions)  # 新模型下，同样的状态s_t，选同一个动作的概率（带梯度）
+    new_log_probs = log_probs.gather(dim=-1, index=actions).squeeze(-1)  # [B] 与 advantages 对齐，避免 [B, B] 静默广播
+    old_log_probs = old_log_probs.squeeze(-1).detach()
     entropy = -(log_probs.exp() * log_probs).sum(dim=-1).mean()  # 熵: H = - sum(p * log(p))
 
     # 1. 策略比率 r_t(theta)

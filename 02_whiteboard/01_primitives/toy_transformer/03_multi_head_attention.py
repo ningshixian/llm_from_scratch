@@ -14,9 +14,9 @@ class MultiHeadAttention(nn.Module):
         self.d_k = d_model // n_heads # head_dim
 
         # 定义 Q, K, V 的线性变换矩阵
-        self.W_q = nn.Linear(d_model, d_model, bias=False)
-        self.W_k = nn.Linear(d_model, d_model, bias=False)
-        self.W_v = nn.Linear(d_model, d_model, bias=False)
+        self.W_q = nn.Linear(d_model, d_model, bias=qkv_bias)
+        self.W_k = nn.Linear(d_model, d_model, bias=qkv_bias)
+        self.W_v = nn.Linear(d_model, d_model, bias=qkv_bias)
         # 输出投影层
         self.W_o = nn.Linear(d_model, d_model)
         # self.dropout = nn.Dropout(dropout)

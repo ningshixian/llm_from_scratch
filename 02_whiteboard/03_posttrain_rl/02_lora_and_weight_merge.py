@@ -56,6 +56,10 @@ assert not layer.linear.weight.requires_grad, "主权重应该被冻结"
 assert count_trainable_parameters(layer) == 8 * (in_dim + out_dim), "LoRA 可训练参数量统计错误"
 assert layer.lora_A.shape == (in_dim, 8), "lora_A 形状错误"
 assert layer.lora_B.shape == (8, out_dim), "lora_B 形状错误"
+assert torch.allclose(layer.lora_B, torch.zeros_like(layer.lora_B)), "lora_B 初始应为 0"
+# 写入非零增量以真正验证 merge_weights 转置方向是否正确
+with torch.no_grad():
+    layer.lora_B.normal_(0, 0.05)
 out_before_merge = layer(x)
 layer.merge_weights()
 out_after_merge = layer(x)

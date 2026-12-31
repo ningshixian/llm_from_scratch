@@ -301,7 +301,7 @@ def ppo_losses(
 
 def k3_kl(new_logp: torch.Tensor, ref_logp: torch.Tensor) -> torch.Tensor:
     """Schulman's non-negative unbiased KL estimator: exp(ref - new) - (ref - new) - 1."""
-    diff = ref_logp - new_logp
+    diff = (ref_logp - new_logp).clamp(-20.0, 20.0)
     return torch.exp(diff) - diff - 1.0
 
 

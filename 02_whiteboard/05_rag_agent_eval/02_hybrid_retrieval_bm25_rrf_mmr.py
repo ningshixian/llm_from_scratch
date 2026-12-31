@@ -98,8 +98,11 @@ def mmr_rerank(
         best_idx, best_score = None, float("-inf")
         for idx in remaining:
             rel = float(q_sims[idx].item())
-            red = max(float(doc_sims[idx, s].item()) for s in selected_local) if selected_local else 0.0
-            score = lambda_mult * rel - (1.0 - lambda_mult) * red
+            if not selected_local:
+                score = rel  # 首篇固定按最大相关性选取（避免 lambda=0 时全 0 退化）
+            else:
+                red = max(float(doc_sims[idx, s].item()) for s in selected_local)
+                score = lambda_mult * rel - (1.0 - lambda_mult) * red
             if score > best_score:
                 best_score = score
                 best_idx = idx

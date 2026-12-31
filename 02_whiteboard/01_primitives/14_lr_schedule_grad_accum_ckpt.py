@@ -84,12 +84,18 @@ class SimpleCheckpointFn(torch.autograd.Function):
         x_re = x.detach().requires_grad_(x.requires_grad)
         with torch.enable_grad():
             out_re = ctx.run_fn(x_re)
-        grads = torch.autograd.grad(
+        inputs = (x_re, *params)
+        req_inputs = [t for t in inputs if t.requires_grad]
+        if not req_inputs:
+            return (None,) * (1 + len(inputs))
+        req_grads = torch.autograd.grad(
             out_re,
-            (x_re, *params),
+            req_inputs,
             grad_outputs=grad_out,
             allow_unused=True,
         )
+        grad_iter = iter(req_grads)
+        grads = [next(grad_iter) if t.requires_grad else None for t in inputs]
         return (None, *grads)
 
 

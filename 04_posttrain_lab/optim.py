@@ -87,16 +87,24 @@ class HybridMuonAdamW:
         weight_decay: float = 0.01,
     ) -> None:
         matrix_params: list[nn.Parameter] = []
-        other_params: list[nn.Parameter] = []
+        adam_decay: list[nn.Parameter] = []
+        adam_no_decay: list[nn.Parameter] = []
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
             if p.ndim == 2 and not any(tok in name for tok in _NON_MUON_SUBSTRINGS):
                 matrix_params.append(p)
+            elif p.ndim >= 2:
+                adam_decay.append(p)
             else:
-                other_params.append(p)
+                adam_no_decay.append(p)
 
-        self.adamw = torch.optim.AdamW(other_params, lr=lr, weight_decay=weight_decay) if other_params else None
+        adam_groups = []
+        if adam_decay:
+            adam_groups.append({"params": adam_decay, "weight_decay": weight_decay})
+        if adam_no_decay:
+            adam_groups.append({"params": adam_no_decay, "weight_decay": 0.0})
+        self.adamw = torch.optim.AdamW(adam_groups, lr=lr) if adam_groups else None
         self.muon = Muon(matrix_params, lr=muon_lr or (lr * 10.0), weight_decay=weight_decay) if matrix_params else None
         self.optimizers = [opt for opt in (self.adamw, self.muon) if opt is not None]
         self.base_lrs = [g["lr"] for opt in self.optimizers for g in opt.param_groups]

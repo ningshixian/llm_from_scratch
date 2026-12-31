@@ -10,8 +10,11 @@ class LlamaMLP(nn.Module):
     LLaMA 中的 MLP 层，采用 SwiGLU 激活函数。
     结构特点：三个线性投影层，且不使用偏置项 (bias=False)。
     """
-    def __init__(self, dim: int, hidden_dim: int):
+    def __init__(self, dim: int, hidden_dim: int, multiple_of: int | None = None):
         super().__init__()
+        if multiple_of is not None:
+            hidden_dim = int(2 * hidden_dim / 3)
+            hidden_dim = multiple_of * ((hidden_dim + multiple_of - 1) // multiple_of)
         # 固定依赖：SwiGLU 的三个无 bias 投影。
         self.gate_proj = nn.Linear(dim, hidden_dim, bias=False)
         self.up_proj = nn.Linear(dim, hidden_dim, bias=False)

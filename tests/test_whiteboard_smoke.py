@@ -21,9 +21,7 @@ WHITEBOARD_DIR = REPO_ROOT / "02_whiteboard"
 # - are library modules or training loops meant to be imported/launched separately
 # - contain intentional study placeholders / commented-out definitions (never silently rewritten)
 EXCLUDED_FROM_EXEC = {
-    "02_whiteboard/01_primitives/02_layernorm_and_rmsnorm.py",  # existing demo line 71 calls commented-out batch_norm
     "02_whiteboard/01_primitives/03_sin_cos_pe.py",  # optional matplotlib import
-    "02_whiteboard/01_primitives/12_adam.py",  # existing demo TypeError: train() arg mismatch
     "02_whiteboard/01_primitives/tokenizer_libs/test_hf_tokenizers.py",  # optional tokenizers
     "02_whiteboard/01_primitives/tokenizer_libs/test_tiktoken.py",  # optional tiktoken
     "02_whiteboard/01_primitives/toy_transformer/06_transformer_block.py",  # optional transformers BertTokenizer
@@ -32,10 +30,7 @@ EXCLUDED_FROM_EXEC = {
     "02_whiteboard/02_attention_arch/12_gpt2_with_kv_cache.py",  # optional tiktoken
     "02_whiteboard/02_attention_arch/13_deepseek_v3_model.py",  # optional Triton kernel module
     "02_whiteboard/02_attention_arch/llama3/__init__.py",
-    "02_whiteboard/02_attention_arch/llama3/attention_with_rope_kvcache.py",
-    "02_whiteboard/02_attention_arch/llama3/ffn.py",  # existing demo passes unexpected kwarg multiple_of
-    "02_whiteboard/02_attention_arch/llama3/transformer.py",
-    "02_whiteboard/03_posttrain_rl/08_rlhf_ppo_4model.py",  # existing demo NameError: actor not defined
+    "02_whiteboard/02_attention_arch/llama3/transformer.py",  # uses package-relative imports
     "02_whiteboard/03_posttrain_rl/15_train_reinforce_pp.py",  # optional pandas/wandb/transformers
     "02_whiteboard/03_posttrain_rl/dapo/dapo_train.py",  # full training script
     "02_whiteboard/03_posttrain_rl/dapo/reward_func.py",

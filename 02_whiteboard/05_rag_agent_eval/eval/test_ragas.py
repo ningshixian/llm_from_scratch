@@ -26,28 +26,24 @@ RAGAS 是目前 RAG 评估领域最主流的开源框架，它的核心设计理
 2. 系统上线后从生产日志里提取真实用户查询、结合隐式反馈筛选困难样本；再由领域专家做质量审核和边界 case 补充。
 """
 
-# Example data
-data = {
-    "query": ["What is the capital of France?"],
-    "generated_response": ["Paris is the capital of France."],
-    "retrieved_documents": [["Paris is the capital of France. It is a major European city known for its culture."]]
-}
+if __name__ == "__main__":
+    # Example data (RAGAS v0.1 schema；v0.2+ 改为 user_input / response / retrieved_contexts / reference)
+    data = {
+        "question": ["What is the capital of France?"],
+        "answer": ["Paris is the capital of France."],
+        "contexts": [["Paris is the capital of France. It is a major European city known for its culture."]],
+        "ground_truth": ["Paris"],
+    }
 
-# Convert the data to a Hugging Face Dataset
-dataset = Dataset.from_dict(data)
-
-# Define the metrics you want to evaluate
-metrics = [
-    faithfulness,
-    answer_relevancy,
-    answer_correctness,
-    context_precision,
-    context_recall,
-]
-
-# Evaluate the dataset using the selected metrics
-results = evaluate(dataset, metrics)
-
-# Display the results
-for metric_name, score in results.items():
-    print(f"{metric_name}: {score:.2f}")
+    dataset = Dataset.from_dict(data)
+    metrics = [
+        faithfulness,
+        answer_relevancy,
+        answer_correctness,
+        context_precision,
+        context_recall,
+    ]
+    results = evaluate(dataset, metrics)
+    items = results.items() if hasattr(results, "items") else results.to_pandas().mean(numeric_only=True).items()
+    for metric_name, score in items:
+        print(f"{metric_name}: {score:.2f}")

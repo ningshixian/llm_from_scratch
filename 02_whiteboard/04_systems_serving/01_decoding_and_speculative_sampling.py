@@ -120,8 +120,9 @@ def speculative_greedy(target, draft, input_ids, max_new_tokens, gamma=4):
             draft_token = draft(proposal)[:, -1, :].argmax(-1, keepdim=True)
             proposal = torch.cat([proposal, draft_token], dim=1)
 
-        # target 对 proposal 中每个草稿 token 做并行验证。
-        target_pred = target(proposal)[:, prefix_len - 1:-1, :].argmax(-1)
+        # target 对 proposal 中每个草稿 token 及末尾 bonus 位做并行验证。
+        target_all = target(proposal)[:, prefix_len - 1:, :].argmax(-1)  # [1, steps + 1]
+        target_pred = target_all[:, :steps]
         draft_tokens = proposal[:, prefix_len:]
         mismatch = target_pred.ne(draft_tokens)
         accepted = steps if not mismatch.any() else mismatch[0].nonzero()[0].item()
@@ -129,8 +130,10 @@ def speculative_greedy(target, draft, input_ids, max_new_tokens, gamma=4):
         if accepted:
             input_ids = torch.cat([input_ids, draft_tokens[:, :accepted]], dim=1)
             generated += accepted
-        if accepted < steps and generated < max_new_tokens:
-            input_ids = torch.cat([input_ids, target_pred[:, accepted:accepted + 1]], dim=1)
+        if generated < max_new_tokens:
+            # 未全接受取修正 token；全接受取 bonus token（与概率版 K+1 机制一致）
+            next_tok = target_all[:, accepted:accepted + 1]
+            input_ids = torch.cat([input_ids, next_tok], dim=1)
             generated += 1
 
     return input_ids
@@ -151,7 +154,7 @@ def speculative_sampling_step(
         p = target_probs[i, tok]
         q = draft_probs[i, tok]
         alpha = torch.tensor(1.0) if q == 0 else torch.minimum(torch.tensor(1.0), p / q)
-        if torch.rand((), generator=generator).item() <= alpha.item():
+        if torch.rand((), generator=generator).item() < alpha.item():
             accepted.append(int(tok))
         else:
             residual = torch.clamp(target_probs[i] - draft_probs[i], min=0.0)

@@ -2,7 +2,10 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from .rope import RotaryEmbedding
+try:
+    from .rope import RotaryEmbedding
+except ImportError:
+    from rope import RotaryEmbedding
 
 torch.manual_seed(42)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -79,25 +82,27 @@ class GroupedQueryAttention(nn.Module):
         q = self.rope(q, start_pos=start_pos, seq_len=T)
         k = self.rope(k, start_pos=start_pos, seq_len=T)
 
-        # =========更新与维护 KV Cache
+        # =========更新与维护 KV Cache（必须在 repeat_interleave 之前保存 H_kv 缓存）
         # GQA 让 KV Cache 缩小到 H_kv/H，提升吞吐量
         if kv_cache is not None:
             past_k, past_v = kv_cache
-            k = torch.cat([past_k, k], dim=2)  # # 拼接在 seq_len 维度: (B, H_kv, T_past + T_q, d_k)
+            k = torch.cat([past_k, k], dim=2)  # 拼接在 seq_len 维度: (B, H_kv, T_past + T_q, d_k)
             v = torch.cat([past_v, v], dim=2)
+        present_kv = (k, v)
         
         # =========GQA：扩展 KV 到 Q 的头数
-        # [B, H_kv, T, d_k] → [B, n_heads, T, d_k]
+        # [B, H_kv, S, d_k] → [B, n_heads, S, d_k]
         k = torch.repeat_interleave(k, repeats=self.repetitions, dim=1)
         v = torch.repeat_interleave(v, repeats=self.repetitions, dim=1)
 
         # 计算注意力（与 MHA 相同）
-        scores = (q @ k.transpose(-2, -1)) / (self.d_k ** 0.5)    # (B, H, T, d_k) * (B, H, d_k, T) -> (B, H, T, T)
+        scores = (q @ k.transpose(-2, -1)) / (self.d_k ** 0.5)    # (B, H, T, S)
         
-        # 因果掩码处理
-        # 仅在 Prefill 阶段且输入长度大于 1 时需要添加因果下三角 Mask
+        # 因果掩码处理（兼容 Prefill 与带 cache 的 Chunked Prefill）
         if T > 1:
-            scores.masked_fill_(self.causal_mask.bool()[:T, :T], -torch.inf)
+            S = k.size(2)
+            causal = torch.triu(torch.ones(T, S, dtype=torch.bool, device=x.device), diagonal=S - T + 1)
+            scores.masked_fill_(causal, -torch.inf)
         
         attn = F.softmax(scores, dim=-1)
         attn = self.dropout(attn)
@@ -107,7 +112,7 @@ class GroupedQueryAttention(nn.Module):
         context = context.transpose(1, 2).contiguous().view(B, T, -1)
         output = self.wo(context)
         
-        return output, (k, v)  # 返回 KV Cache 以便下次调用
+        return output, present_kv  # 返回未扩展的 H_kv 缓存以便下次调用
 
 
 if __name__ == "__main__":

@@ -54,7 +54,7 @@ class MHAWithKVCache(nn.Module):
         # ④ causal mask：只有 prefill (T>1) 需要；decode (T=1) 天然可见全部历史
         if T > 1:
             S = k.shape[2]
-            mask = torch.tril(torch.ones(T, S, dtype=torch.bool, device=x.device))
+            mask = torch.tril(torch.ones(T, S, dtype=torch.bool, device=x.device), diagonal=S - T)
             # 通用写法（应对 prefill 之后还有 chunked prefill）：
             # mask = q_pos[:, None] >= k_pos[None, :]
             scores = scores.masked_fill(~mask, float("-inf"))
@@ -76,7 +76,7 @@ def generate(model, x, max_new_tokens):
     model.reset_cache()
     out = model(x)                      # prefill：整段 prompt 一次算完，缓存 K/V
     for _ in range(max_new_tokens):
-        next_tok = out[:, -1:].argmax(-1, keepdim=True)   # (B, 1)
+        next_tok = out[:, -1].argmax(-1, keepdim=True)   # (B, 1)
         x = torch.cat([x, next_tok], dim=1)
         out = model(next_tok)           # decode：只喂新 token，K/V 从缓存取
     return x
@@ -103,6 +103,8 @@ class MHAWithPreallocCache(nn.Module):
 
     def forward(self, x):
         B, T, _ = x.shape
+        assert B == 1, "MHAWithPreallocCache 简化版预分配 B=1"
+        assert self.pos + T <= self.max_seq_len, "超出预分配 KV Cache 最大长度"
         q = self.W_q(x).view(B, T, self.num_heads, self.d_k).transpose(1, 2)
         k = self.W_k(x).view(B, T, self.num_heads, self.d_k).transpose(1, 2)
         v = self.W_v(x).view(B, T, self.num_heads, self.d_k).transpose(1, 2)
@@ -165,7 +167,7 @@ class GQAWithKVCache(nn.Module):
         scores = q @ k.transpose(-2, -1) / math.sqrt(self.d_k)
         if T > 1:
             S = k.shape[2]
-            mask = torch.tril(torch.ones(T, S, dtype=torch.bool, device=x.device))
+            mask = torch.tril(torch.ones(T, S, dtype=torch.bool, device=x.device), diagonal=S - T)
             scores = scores.masked_fill(~mask, float("-inf"))
 
         attn = F.softmax(scores, dim=-1) @ v
@@ -206,7 +208,7 @@ class MLAWithKVCache(nn.Module):
         scores = q @ k.transpose(-2, -1) / math.sqrt(self.d_k)
         if T > 1:
             S = k.shape[2]
-            mask = torch.tril(torch.ones(T, S, dtype=torch.bool, device=x.device))
+            mask = torch.tril(torch.ones(T, S, dtype=torch.bool, device=x.device), diagonal=S - T)
             scores = scores.masked_fill(~mask, float("-inf"))
 
         attn = F.softmax(scores, dim=-1) @ v
@@ -218,7 +220,7 @@ class MLAWithKVCache(nn.Module):
 # ============================================================
 # MHA : 2(K,V) × H × d_k × dtype            = 2 × d_model × bytes
 # GQA : 2 × G × d_k × bytes                 = MHA × (G/H)
-# MLA : latent_dim × bytes                  （K/V 共用一个 latent，只有 1 份）
+# MLA : (latent_dim + d_rope) × bytes       （K/V 共用 latent，含 DeepSeek 解耦 RoPE key）
 # 总量 = 每层 × n_layers × B × S
 # 例：LLaMA-7B (32层, d_model=4096, fp16) 每 token ≈ 32 × 2 × 4096 × 2B = 0.5 MB
 #     → 1M token 上下文 ≈ 500 GB → 必须 GQA/MLA/量化/PagedAttention

@@ -87,7 +87,7 @@ if __name__ == "__main__":
     expected_bubble = (4 - 1) / (12 + 4 - 1)
     assert abs(gpipe["bubble_ratio"] - expected_bubble) < 1e-6
     assert abs(onef1b["bubble_ratio"] - expected_bubble) < 1e-6
-    # 关键结论：GPipe 峰值激活随 m 线性增长 (O(m)=12)，1F1B 仅受限于 p (<= 2p-1=7，O(p))
+    # 关键结论：GPipe 峰值激活随 m 线性增长 (O(m)=12)；本贪心 1F1B 峰值 <= 2p-1=7（Megatron 标准 1F1B 限制 warmup=p-s，峰值严格为 p）
     assert gpipe["peak_live_activations"][0] == 12
     assert onef1b["peak_live_activations"][0] <= 2 * 4 - 1
     assert onef1b["peak_live_activations"][0] < gpipe["peak_live_activations"][0]

@@ -279,11 +279,20 @@ def test_moe_muon_data_splits_and_safety():
     opt.step()
     assert 0.1 <= lr_multiplier(50, 100, schedule="wsd") <= 1.0
 
-    # Curriculum splits must have zero train/eval overlap
-    tr, ev = build_curriculum_splits(n_per_level=60, eval_per_level=10, seed=42)
+    # Curriculum splits must have zero train/eval prompt overlap across all 3 levels (including L1!)
+    tr, ev = build_curriculum_splits(n_per_level=200, eval_per_level=30, seed=42)
     for lvl in (1, 2, 3):
-        assert len(tr[lvl]) == 50 and len(ev[lvl]) == 10
-        assert tr[lvl][-1] is not ev[lvl][0]
+        tr_prompts = {x.prompt for x in tr[lvl]}
+        ev_prompts = {x.prompt for x in ev[lvl]}
+        assert len(ev[lvl]) == 30
+        assert tr_prompts.isdisjoint(ev_prompts), f"Train/eval prompt leakage in level {lvl}"
+
+    # Pretrain 4D packing boundary token must have mask=0 so doc1 last token does not predict doc2 first token
+    doc_a, doc_b = [1, 2, 3], [4, 5, 6]
+    _px, pm, _ppos, pdoc = pack_sft_with_positions(
+        [(doc_a, [0, 1, 1]), (doc_b, [0, 1, 1])], context_length=8, pad_id=0
+    )
+    assert pm[0, 3].item() == 0 and pdoc[0, 2].item() != pdoc[0, 3].item()
 
     tok = ByteChatTokenizer()
     pairs = build_preference_pairs(tok, tr[2][:6], include_format_negatives=True)

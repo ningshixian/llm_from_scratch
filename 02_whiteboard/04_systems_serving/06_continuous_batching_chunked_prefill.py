@@ -85,6 +85,8 @@ class ContinuousBatchScheduler:
             scheduled.append((req.req_id, req.phase, amt))
             if req.phase == "prefill":
                 req.remaining_prefill -= amt
+                if req.remaining_prefill == 0 and req.remaining_decode == 0:
+                    req.status = "completed"
             else:
                 req.remaining_decode -= amt
                 if req.remaining_decode == 0:

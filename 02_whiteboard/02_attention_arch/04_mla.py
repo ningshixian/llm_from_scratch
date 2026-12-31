@@ -60,17 +60,16 @@ class MultiHeadLatentAttention(nn.Module):
         c_q = self.q_norm(self.W_DQ(x))
         q = self.W_UQ(c_q).view(B, T, self.n_heads, self.d_k).transpose(1, 2)
         
-        # ================= 2. KV 计算 =================
-        # KV 隐变量
+        # ================= 2. KV 压缩与更新 KV Cache =================
+        # KV 隐变量（先拼接缓存，再用全长 c_kv 解压 K/V）
         c_kv = self.kv_norm(self.W_DKV(x))  # (B, T, d_latent)
-        # 通过上投影矩阵将低秩 c_kv 解压为全量 K 和 V
-        k = self.W_UK(c_kv).view(B, T, self.n_heads, self.d_k).transpose(1, 2)
-        v = self.W_UV(c_kv).view(B, T, self.n_heads, self.d_k).transpose(1, 2)
-        
-        # ================= 3. 更新 KV Cache =================
-        # (只缓存低维度的 c_kv，大幅节省显存)
         if kv_cache is not None:
-            c_kv = torch.cat([kv_cache, c_kv], dim=1)  # [B, T, d_latent]
+            c_kv = torch.cat([kv_cache, c_kv], dim=1)  # [B, T_total, d_latent]
+        T_total = c_kv.size(1)
+
+        # 通过上投影矩阵将低秩 c_kv 解压为全量 K 和 V（教学解压版；推理优化可矩阵吸收）
+        k = self.W_UK(c_kv).view(B, T_total, self.n_heads, self.d_k).transpose(1, 2)
+        v = self.W_UV(c_kv).view(B, T_total, self.n_heads, self.d_k).transpose(1, 2)
 
         # # ================= Scaled Dot-Product Attention =================
         scores = (q @ k.transpose(-2, -1)) / (self.d_k ** 0.5)  # (B, H, T, T)
@@ -100,12 +99,10 @@ if __name__ == "__main__":
     x_prefill = torch.randn(2, 6, args.d_model)
     out_prefill, cache = mla(x_prefill, start_pos=0)
     print("Prefill 输出形状:", out_prefill.shape)
-    print("c_kv cache 形状:", cache[0].shape)      # [2, 6, 128]
-    print("k_rope cache 形状:", cache[1].shape)    # [2, 8, 6, 64]
+    print("c_kv cache 形状:", cache.shape)          # [2, 6, 128]
 
     # 2. Decode 阶段 (逐 Token 自回归生成)
     x_token = torch.randn(2, 1, args.d_model)
     out_token, cache = mla(x_token, start_pos=6, kv_cache=cache)
     print("Decode 输出形状:", out_token.shape)
-    print("更新后 c_kv cache 形状:", cache[0].shape)   # [2, 7, 128]
-    print("更新后 k_rope cache 形状:", cache[1].shape) # [2, 8, 7, 64]
+    print("更新后 c_kv cache 形状:", cache.shape)     # [2, 7, 128]

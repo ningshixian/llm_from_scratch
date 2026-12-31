@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-"""
+r"""
 ================================================================================
 模块名称: RLHF-PPO 核心算法实现 (LLM-PPO Alignment Engine)
 ================================================================================
@@ -51,11 +51,13 @@ class RLHF_PPO:
         ref_model: nn.Module,
         reward_model: nn.Module,
         eos_token_id: int,               # 补充: 动态判定终止符
+        pad_token_id: int = 0,
         kl_coef: float = 0.05,
         clip_eps: float = 0.2,
         vf_clip_eps: float = 0.2,
         gamma: float = 1.0,
-        lam: float = 0.95
+        lam: float = 0.95,
+        lr: float = 1e-4,
     ):
         self.actor = actor
         self.critic = critic
@@ -63,11 +65,14 @@ class RLHF_PPO:
         self.reward_model = reward_model.eval()  # 冻结参数
 
         self.eos_token_id = eos_token_id  # 用于动态生成掩码
+        self.pad_token_id = pad_token_id
         self.kl_coef = kl_coef          # KL 散度惩罚系数 (beta)
         self.clip_eps = clip_eps        # 截断阈值
-        self.vf_clip_eps = vf_clip_eps  # 价值函数损失权重
+        self.vf_clip_eps = vf_clip_eps  # 价值函数剪裁阈值
         self.gamma = gamma              # 折扣因子
         self.lam = lam                  # GAE 平滑因子
+        self.optimizer_actor = torch.optim.AdamW(self.actor.parameters(), lr=lr)
+        self.optimizer_critic = torch.optim.AdamW(self.critic.parameters(), lr=lr)
     
     def build_dynamic_gen_mask(self, gen_tokens: torch.Tensor) -> torch.Tensor:
         """
@@ -97,8 +102,8 @@ class RLHF_PPO:
         gen_mask = self.build_dynamic_gen_mask(gen_tokens)  # (B, gen_len)
 
         # 2. 获取 Actor 与 Ref 模型的 logits 与 log_probs
-        actor_logits = self.actor(seq_tokens).logits[:, prompt_len - 1 : -1, :]
-        ref_logits = self.ref_model(seq_tokens).logits[:, prompt_len - 1 : -1, :]
+        actor_logits = self.actor(seq_tokens, attention_mask=attention_mask).logits[:, prompt_len - 1 : -1, :]
+        ref_logits = self.ref_model(seq_tokens, attention_mask=attention_mask).logits[:, prompt_len - 1 : -1, :]
 
         actor_log_probs = actor_logits.log_softmax(dim=-1).gather(2, gen_tokens.unsqueeze(-1)).squeeze(-1)
         ref_log_probs = ref_logits.log_softmax(dim=-1).gather(2, gen_tokens.unsqueeze(-1)).squeeze(-1)
@@ -111,7 +116,7 @@ class RLHF_PPO:
         rm_score = self.reward_model(seq_tokens, attention_mask=attention_mask)   # (B,)
         
         # 找到每个 batch 中最后一个有效 token 的索引 (即首个 <eos> 或达到最大长度处)
-        last_indices = gen_mask.sum(dim=-1).long() - 1  # 不考虑全为非法 Pad
+        last_indices = (gen_mask.sum(dim=-1).long() - 1).clamp_min(0)
         for b in range(B):
             rewards[b, last_indices[b]] += rm_score[b]
 
@@ -128,7 +133,7 @@ class RLHF_PPO:
         """针对 Token 序列计算反向 GAE"""
         B, T = rewards.shape
         advantages = torch.zeros_like(rewards)  # 优势估计数组
-        last_gae = torch.zeros(B,)  # 初始化 GAE 累计值为 0
+        last_gae = torch.zeros(B, device=rewards.device)  # 初始化 GAE 累计值为 0
 
         for t in reversed(range(T)):    # 从后往前计算
             # 若下一步存在，仅在下一步也是有效动作时保留价值预测，否则阻断为 0
@@ -149,7 +154,7 @@ class RLHF_PPO:
 
     @staticmethod
     def masked_whiten(advantages: torch.Tensor, mask: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
-        """仅对有效 Token 区域进行无偏标准化"""
+        """仅对有效 Token 区域进行标准化（总体方差）"""
         mask_sum = mask.sum()
         if mask_sum == 0:
             return advantages
@@ -168,24 +173,24 @@ class RLHF_PPO:
         advantages: torch.Tensor,     # (B, gen_len)
         returns: torch.Tensor,        # (B, gen_len)
         gen_mask: torch.Tensor        # (B, gen_len)
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> dict:
         """计算 Actor 和 Critic 的损失"""
         self.actor.train()
         self.critic.train()
         gen_tokens = seq_tokens[:, prompt_len:]
 
-        # 1. 重新前向推理,获得当前 Actor log_prob 与 Critic value
+        # 1. 重新前向推理,获得当前 Actor log_prob 与 Critic value（与 Actor 对齐到 prompt_len-1:-1，即 V(s_t)）
         new_logits = self.actor(seq_tokens, attention_mask=attention_mask).logits[:, prompt_len - 1 : -1, :]
         new_log_probs = new_logits.log_softmax(dim=-1).gather(2, gen_tokens.unsqueeze(-1)).squeeze(-1)
-        new_values = self.critic(seq_tokens, attention_mask=attention_mask)[:, prompt_len:]
+        new_values = self.critic(seq_tokens, attention_mask=attention_mask)[:, prompt_len - 1 : -1]
         
         # 2. 对优势进行 Masked Whiten 标准化
         norm_advantages = self.masked_whiten(advantages, gen_mask)
 
         # 3. Actor Loss (PPO-Clip)
         ratio = torch.exp(new_log_probs - old_log_probs)
-        surr1 = ratio * advantages
-        surr2 = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * advantages
+        surr1 = ratio * norm_advantages
+        surr2 = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * norm_advantages
         actor_loss = -torch.min(surr1, surr2)
         actor_loss = (actor_loss * gen_mask).sum() / (gen_mask.sum() + 1e-8)
         # Masking (关键：只计算 Response 部分的 Loss)
@@ -217,56 +222,68 @@ class RLHF_PPO:
 
 
 if __name__ == "__main__":
-    
-    # 模拟环境与配置参数
-    EOS_ID = 2
-    PROMPT_LEN = 8
-    GEN_LEN = 16
-    ROLLOUT_BATCH_SIZE = 128   # 一次 Rollout 采样的 Prompt 数量
-    MINI_BATCH_SIZE = 32      # PPO 单步反向传播的批大小
-    PPO_EPOCHS = 2            # 对这批经验重复更新 2 轮
-    
-    # 初始化四模型
+    from types import SimpleNamespace
+
+    torch.manual_seed(42)
+    device = torch.device("cpu")
+    VOCAB, HIDDEN = 64, 16
+    EOS_ID, PAD_ID = 2, 0
+    PROMPT_LEN, GEN_LEN = 4, 6
+    ROLLOUT_BATCH_SIZE, MINI_BATCH_SIZE, PPO_EPOCHS = 8, 4, 2
+
+    class _ToyActor(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = nn.Embedding(VOCAB, HIDDEN)
+            self.head = nn.Linear(HIDDEN, VOCAB)
+
+        def forward(self, ids, attention_mask=None):
+            return SimpleNamespace(logits=self.head(self.emb(ids)))
+
+        def generate(self, prompts, max_new_tokens):
+            gen = torch.randint(3, VOCAB, (prompts.size(0), max_new_tokens), device=prompts.device)
+            return torch.cat([prompts, gen], dim=1)
+
+    class _ToyCritic(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = nn.Embedding(VOCAB, HIDDEN)
+            self.head = nn.Linear(HIDDEN, 1)
+
+        def forward(self, ids, attention_mask=None):
+            return self.head(self.emb(ids)).squeeze(-1)
+
+    class _ToyRM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = nn.Embedding(VOCAB, HIDDEN)
+            self.head = nn.Linear(HIDDEN, 1)
+
+        def forward(self, ids, attention_mask=None):
+            return self.head(self.emb(ids[:, -1])).squeeze(-1)
+
+    actor, ref_model = _ToyActor().to(device), _ToyActor().to(device)
+    critic, reward_model = _ToyCritic().to(device), _ToyRM().to(device)
+
     rlhf = RLHF_PPO(
         actor=actor,
         critic=critic,
         ref_model=ref_model,
         reward_model=reward_model,
-        eos_token_id=EOS_ID
+        eos_token_id=EOS_ID,
+        pad_token_id=PAD_ID,
     )
-    
-    # =========================================================================
-    # 阶段 1: Rollout 采样 (全量在 torch.no_grad 下进行)
-    # =========================================================================
+
     with torch.no_grad():
-        # 1. 模拟采样 Prompt，并自回归生成 Response
-        prompts = torch.randint(3, 256, (ROLLOUT_BATCH_SIZE, PROMPT_LEN), device=device)
-        seq_tokens = rlhf.actor.generate(prompts, max_new_tokens=GEN_LEN)  # (B, L)
+        prompts = torch.randint(3, VOCAB, (ROLLOUT_BATCH_SIZE, PROMPT_LEN), device=device)
+        seq_tokens = rlhf.actor.generate(prompts, max_new_tokens=GEN_LEN)
         attention_mask = torch.ones_like(seq_tokens)
-
-        # 2. 获取基线值估算 (Critic)
-        old_values = rlhf.critic(seq_tokens)[:, PROMPT_LEN:]  # (B, gen_len)
-
-        # 3. 动态算 Mask、KL 惩罚与 RM 注入
+        # Critic V(s_t) 严格对齐 Actor 预测 gen_tokens 的位置 prompt_len - 1 : -1
+        old_values = rlhf.critic(seq_tokens, attention_mask=attention_mask)[:, PROMPT_LEN - 1 : -1]
         rewards, old_log_probs, gen_mask = rlhf.compute_rewards_with_kl(
             seq_tokens, attention_mask, PROMPT_LEN
         )
-
-        # 4. 全局计算 Token-level GAE 优势与目标回报
         advantages, returns = rlhf.compute_token_gae(rewards, old_values, gen_mask)
-        
-        # 保存轨迹 trajectories
-        trajectories = {
-            'input_ids': prompts,
-            'seq_tokens': seq_tokens,
-            'old_log_probs': old_log_probs, # [B, L]
-            'rewards': rewards,             # [B, L]
-            'values': old_values,           # [B, L]
-            'advantages': advantages,     # [B, L]
-            'returns': returns,               # [B, L]
-            'attention_mask': attention_mask,
-            'loss_mask': gen_mask
-        }
     
     # =========================================================================
     # 阶段 2: PPO Mini-Batch 多轮更新

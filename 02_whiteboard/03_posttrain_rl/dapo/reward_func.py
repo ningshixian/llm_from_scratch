@@ -1,5 +1,7 @@
 import re
 def extract_answer(text):
+    if "<answer>" not in text or "</answer>" not in text:
+        return ""
     answer = text.split("<answer>")[-1]
     answer = answer.split("</answer>")[0]
     return answer.strip()
@@ -33,8 +35,8 @@ def digit_reward(prompts, responses, answers):
 
 # 格式奖励
 def hard_format_reward(prompts, responses, answers):
-    pattern = r"^<think>\n.*?\n</think>\n<answer>\n.*?\n</answer>\n$"
-    matches = [re.match(pattern, response) for response in responses]
+    pattern = r"^<think>\n.*?\n</think>\n<answer>\n.*?\n</answer>\n?$"
+    matches = [re.match(pattern, response, flags=re.DOTALL) for response in responses]
     return [0.5 if match else 0.0 for match in matches]
 
 # 标记奖励（改善格式奖励稀疏问题）

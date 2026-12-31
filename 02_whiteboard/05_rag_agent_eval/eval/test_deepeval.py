@@ -1,5 +1,5 @@
 from deepeval import assert_test
-from deepeval.test_case import LLMTestCase
+from deepeval.test_case import LLMTestCase, LLMTestCaseParams
 from deepeval.metrics import GEval
 
 """
@@ -11,6 +11,7 @@ def test_professionalism():
     metric = GEval(
         name="Professionalism",
         criteria="Determine if the response is professional and helpful.",
+        evaluation_params=[LLMTestCaseParams.INPUT, LLMTestCaseParams.ACTUAL_OUTPUT],
         threshold=0.7
     )
     

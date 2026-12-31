@@ -26,8 +26,11 @@ def trim_context_messages(
     if sum(len(m["content"]) for m in messages) <= max_chars or len(body) <= keep_recent:
         return messages
 
-    old_part = body[:-keep_recent]
-    recent_part = body[-keep_recent:]
+    if keep_recent == 0:
+        old_part, recent_part = body, []
+    else:
+        old_part = body[:-keep_recent]
+        recent_part = body[-keep_recent:]
     summary = " | ".join(f"{m['role']}:{m['content'][:24]}" for m in old_part)
     summary_msg = {"role": "system", "content": f"[历史摘要] {summary}"}
     return system_msgs + [summary_msg] + recent_part

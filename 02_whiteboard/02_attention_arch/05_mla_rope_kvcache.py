@@ -37,7 +37,7 @@ class RotaryEmbedding(nn.Module):
 
     def forward(self, x: torch.Tensor, start_pos: int, seq_len: int) -> torch.Tensor:
         # x: [B, n_heads, seq_len, head_dim]
-        # 扩展 cos, sin 维度以适配广播: (1, seq_len, 1, head_dim)
+        # 扩展 cos, sin 维度以适配广播: (1, 1, seq_len, head_dim)
         cos = self.cos_cached[start_pos : start_pos + seq_len, :].unsqueeze(0).unsqueeze(1)
         sin = self.sin_cached[start_pos : start_pos + seq_len, :].unsqueeze(0).unsqueeze(1)
         return (x * cos) + (self._rotate_half(x) * sin)
@@ -55,8 +55,8 @@ class ModelArgs:
 
 class MultiHeadLatentAttention(nn.Module):
     """
-    不含 RoPE 的极简 MLA 实现
-    核心：KV 缓存只存维度为 kv_lora_rank 的隐变量向量 c_kv
+    带解耦 RoPE 的 MLA 实现
+    核心：KV 缓存只存低维隐变量 c_kv [B, T, d_latent] 和单头共享 k_rope [B, 1, T, d_rope]
     """
     def __init__(self, args: ModelArgs):
         super().__init__()
@@ -106,26 +106,24 @@ class MultiHeadLatentAttention(nn.Module):
         # 拼接内容向量与位置向量: [bsz, n_heads, T, d_k + d_rope]
         q = torch.cat([q_nope, q_rope], dim=-1)
         
-        # ================= 2. KV 计算 =================
-        # KV 隐变量
+        # ================= 2. KV 压缩与更新 KV Cache =================
         c_kv = self.kv_norm(self.W_DKV(x))  # (B, T, d_latent)
-        # 通过上投影矩阵将低秩 c_kv 解压为全量 K 和 V
-        k_nope = self.W_UK(c_kv).view(B, T, self.n_heads, self.d_k).transpose(1, 2)
-        v = self.W_UV(c_kv).view(B, T, self.n_heads, self.d_k).transpose(1, 2)
-        
-        # 单头共享位置编码计算
+        # 单头共享位置编码计算（缓存保持单头 [B, 1, T, d_rope]）
         k_rope = self.wk_head_rope(x).unsqueeze(1)  # [B, 1, T, d_rope]
         k_rope = self.rope(k_rope, start_pos=start_pos, seq_len=T)
-        k_rope = k_rope.expand(-1, self.n_heads, -1, -1)   # 广播单头 k_rope 至所有头并拼接完整 [B, H, T, d_rope]
-        k = torch.cat([k_nope, k_rope], dim=-1)  # [B, H, T, d_k+d_rope]
-        
-        # ================= 3. 更新 KV Cache =================
-        # (只缓存低维度的 c_kv，大幅节省显存)
+
         if kv_cache is not None:
             c_kv_cache, k_rope_cache = kv_cache
-            c_kv = torch.cat([c_kv_cache, c_kv], dim=1)        # [B, T, d_latent]
-            k_rope = torch.cat([k_rope_cache, k_rope], dim=2)  # [B, 1, T, d_rope]
+            c_kv = torch.cat([c_kv_cache, c_kv], dim=1)        # [B, T_total, d_latent]
+            k_rope = torch.cat([k_rope_cache, k_rope], dim=2)  # [B, 1, T_total, d_rope]
         new_kv_cache = (c_kv, k_rope)
+        T_total = c_kv.size(1)
+
+        # 通过上投影矩阵将低秩 c_kv 解压为全量 K_nope 和 V
+        k_nope = self.W_UK(c_kv).view(B, T_total, self.n_heads, self.d_k).transpose(1, 2)
+        v = self.W_UV(c_kv).view(B, T_total, self.n_heads, self.d_k).transpose(1, 2)
+        k_rope_exp = k_rope.expand(-1, self.n_heads, -1, -1)   # 广播单头 k_rope 至所有头 [B, H, T_total, d_rope]
+        k = torch.cat([k_nope, k_rope_exp], dim=-1)            # [B, H, T_total, d_k + d_rope]
 
         # # ================= Scaled Dot-Product Attention =================
         # 注意：这里的 d_k 变成了原维度 + RoPE 维度
@@ -157,11 +155,11 @@ if __name__ == "__main__":
     out_prefill, cache = mla(x_prefill, start_pos=0)
     print("Prefill 输出形状:", out_prefill.shape)   # [2, 6, 512]
     print("c_kv cache 形状:", cache[0].shape)      # [2, 6, 128]
-    print("k_rope cache 形状:", cache[1].shape)    # [2, 8, 6, 32]
+    print("k_rope cache 形状:", cache[1].shape)    # [2, 1, 6, 32] (单头共享)
 
     # 2. Decode 阶段 (逐 Token 自回归生成)
     x_token = torch.randn(2, 1, args.d_model)
     out_token, cache = mla(x_token, start_pos=6, kv_cache=cache)
     print("Decode 输出形状:", out_token.shape)         # [2, 1, 512]
     print("更新后 c_kv cache 形状:", cache[0].shape)   # [2, 7, 128]
-    print("更新后 k_rope cache 形状:", cache[1].shape) # [2, 8, 7, 32]
+    print("更新后 k_rope cache 形状:", cache[1].shape) # [2, 1, 7, 32]

@@ -360,11 +360,13 @@ class ReinForcePlusPlusTrainer(RLOOTrainer):
                             logprobs_diff = new_logprobs - mb_logprobs
                             ratio = torch.exp(logprobs_diff)
 
-                            # reinforce++ 使用ppo loss更新模型
-                            pg_losses = -mb_advantage * ratio
-                            pg_losses2 = -mb_advantage * torch.clamp(ratio, 1.0 - args.cliprange, 1.0 + args.cliprange)
+                            # reinforce++ 使用ppo loss更新模型（扩维并仅对非 pad token 求平均）
+                            adv_2d = mb_advantage.unsqueeze(1)
+                            valid_mask = (~padding_mask[micro_batch_inds]).float()
+                            pg_losses = -adv_2d * ratio
+                            pg_losses2 = -adv_2d * torch.clamp(ratio, 1.0 - args.cliprange, 1.0 + args.cliprange)
                             pg_loss_max = torch.max(pg_losses, pg_losses2)
-                            pg_loss = pg_loss_max.mean()
+                            pg_loss = (pg_loss_max * valid_mask).sum() / valid_mask.sum().clamp_min(1.0)
                             
                             
 

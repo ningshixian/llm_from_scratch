@@ -52,6 +52,7 @@ class SimpleRadixCache:
             else:
                 shared.children.append(TreeNode(tokens[offset + common:], terminal=True))
             return
+        node.terminal = True
         
     def _lcp_len(self, cached_tokens, prompt_tokens):
         match_len = 0
@@ -86,6 +87,7 @@ class SimpleRadixCache:
     def split_prompt(self, prompt_tokens):
         """把 prompt 拆成可复用前缀和需要重算的后缀。"""
         # TODO 4（执行拆分）：根据命中长度拆出可复用前缀与待计算后缀。
+        prompt_tokens = list(prompt_tokens)
         hit_len = self.match_prefix(prompt_tokens)
         hit_prefix = prompt_tokens[:hit_len]
         miss_suffix = prompt_tokens[hit_len:]

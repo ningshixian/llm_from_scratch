@@ -74,6 +74,7 @@ class PagedKVCacheManager:
         self.free_blocks.extend(req.block_table)
         self.free_blocks.sort()
         req.block_table.clear()
+        req.seq_len = 0
 
     def paged_attention_decode(self, req: RequestState, q: torch.Tensor) -> torch.Tensor:
         """单步 Decode 时按块表非连续物理块计算 Attention: q 形状 [num_kv_heads, head_dim]。"""

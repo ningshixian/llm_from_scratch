@@ -3,7 +3,7 @@ SmoothQuant (W8A8 激活异常值迁移) 与 KV Cache 异轴量化面试裸代�
 
 核心考点：
 1. SmoothQuant: LLM 激活中少数通道存在极大异常值 (Outliers)，导致 W8A8 激活量化误差巨大。
-   等价变换: Y = X W^T = (X diag(s)^-1) (diag(s) W)^T
+   等价变换: Y = X W^T = (X diag(s)^-1) (W diag(s))^T  (W 形状 [C_out, C_in])
    其中 s_j = max(|X_j|)^alpha / max(|W_j|)^(1 - alpha)
    将激活量化难度“平滑迁移”到更易量化的权重上，保证浮点结果严格等价而大幅降低 W8A8 误差。
 2. KV Cache 异轴量化 (KIVI 思路):

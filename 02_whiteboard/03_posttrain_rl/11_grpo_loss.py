@@ -11,7 +11,7 @@ def compute_group_advantages(rewards):
     """
     mean = rewards.mean(dim=1, keepdim=True)
     std = rewards.std(dim=1, keepdim=True, unbiased=False)
-    # keepdim=True 方便和rewards做广播运算，unbiased=False 使用样本标准差的无偏估计
+    # keepdim=True 方便和rewards做广播运算，unbiased=False 使用总体(有偏)标准差 ddof=0
     return (rewards - mean) / (std + 1e-4)
 
 
@@ -46,21 +46,22 @@ def grpo_loss(
 
     # 5) final token-level loss
     token_loss = -per_token_loss + beta * per_token_kl
-    loss = (token_loss * mask).sum() / mask.sum()		# 只对有效 Token 求平均
-    return loss.mean()
+    loss = (token_loss * mask).sum() / mask.sum().clamp_min(1.0)		# 只对有效 Token 求平均
+    return loss
 
 
 if __name__ == "__main__":
-    B, G, T = 2, 3, 5
+    B, G, T, V = 2, 3, 5, 16
     BG = B * G
 
-    pi_theta = torch.randn(BG, T, requires_grad=True)
-    pi_old = torch.randn(BG, T)
-    pi_ref = torch.randn(BG, T)
-    # 获取log prob
-    logp_theta = F.log_softmax(pi_theta, dim=-1)
-    logp_ref = F.log_softmax(pi_ref, dim=-1)
-    logp_old = F.log_softmax(pi_old, dim=-1)
+    logits_theta = torch.randn(BG, T, V, requires_grad=True)
+    logits_old = torch.randn(BG, T, V)
+    logits_ref = torch.randn(BG, T, V)
+    actions = torch.randint(0, V, (BG, T, 1))
+    # 沿词表维 V 做 log_softmax，再 gather 采样 token 的 log prob: (B*G, T)
+    logp_theta = F.log_softmax(logits_theta, dim=-1).gather(-1, actions).squeeze(-1)
+    logp_ref = F.log_softmax(logits_ref, dim=-1).gather(-1, actions).squeeze(-1)
+    logp_old = F.log_softmax(logits_old, dim=-1).gather(-1, actions).squeeze(-1)
 
     rewards = torch.randn(BG)
     mask = torch.ones(BG, T)

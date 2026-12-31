@@ -18,6 +18,7 @@ class ToyModel(nn.Module):
 
 
 class MyAdam:
+    """手写 AdamW（默认启用解耦 weight decay；工程中通常跳过 1D norm/bias 衰减）。"""
     def __init__(self, params, lr = 1e-3, beta1 = 0.90, beta2 = 0.999,  eps=1e-8):
         self.params = list(params)
         self.lr = lr
@@ -34,6 +35,8 @@ class MyAdam:
         self.t += 1
         for i, param in enumerate(self.params):
             grad = param.grad
+            if grad is None:
+                continue
 
             # 更新一阶矩 (Momentum) 和 二阶矩 (Variance)
             self.M[i] = self.beta1 * self.M[i] + (1 - self.beta1) * grad
@@ -82,5 +85,5 @@ if __name__ == '__main__':
     optimizer = MyAdam(model.parameters(), lr=0.001)
 
     print("开始本地训练...")
-    train(model, input, labels, loss_fn, optimizer, epochs=1000)
+    train(0, model, input, labels, loss_fn, optimizer, epochs=1000)
     print("训练结束")

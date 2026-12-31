@@ -12,8 +12,8 @@ class LayerNorm(nn.Module):
     def forward(self, x):
         # 在统计每个样本所有维度的值，求均值和方差
         mean = x.mean(-1, keepdim=True)
-        std = x.std(-1, keepdim=True)
-        out_mean_var = (x - mean) / (std + self.eps)
+        var = x.var(-1, keepdim=True, unbiased=False)
+        out_mean_var = (x - mean) / torch.sqrt(var + self.eps)
         out = self.gamma * out_mean_var + self.beta # feature level
         return out
 

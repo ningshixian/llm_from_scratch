@@ -10,6 +10,7 @@ LoRA 变体面试手写对比：LoRA vs rsLoRA vs DoRA + 参数预算反推
 """
 
 import math
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -53,7 +54,7 @@ class LoRAVariantLinear(nn.Module):
         adapted = self.base.weight + delta
         if self.variant != "dora":
             return adapted
-        # 逐输出通道（行）L2 归一化方向，再乘可学习幅度 m
+        # 逐输出通道（行）L2 归一化方向，再乘可学习幅度 m（PEFT 省显存版常对 row_norm 做 detach()）
         row_norm = adapted.norm(p=2, dim=1, keepdim=True).clamp_min(1e-8)
         return self.magnitude.unsqueeze(1) * (adapted / row_norm)
 

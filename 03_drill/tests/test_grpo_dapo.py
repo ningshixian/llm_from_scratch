@@ -27,3 +27,11 @@ def test_grpo_group_adv_and_mask_zero_grad():
     assert loss.dim() == 0 and torch.isfinite(loss)
     loss.backward()
     assert torch.allclose(logp.grad[mask == 0], torch.zeros_like(logp.grad[mask == 0]), atol=1e-7)
+
+    # Verify PPO-style clipping activates when ratio > 1 + clip_eps for positive advantage
+    logp_shift = torch.zeros(3, 2, requires_grad=True)
+    old_shift = torch.full((3, 2), -1.0)  # exp(1.0) ≈ 2.718 > 1.2
+    rew_pos = torch.tensor([1.0, 0.0, 0.0])  # sample 0 has positive advantage
+    l_clip = mod.grpo_loss(logp_shift, old_shift, logp_shift.detach(), rew_pos, torch.ones(3, 2), group_size=3, beta=0.0, clip_eps=0.2)
+    l_clip.backward()
+    assert torch.allclose(logp_shift.grad[0], torch.zeros(2), atol=1e-6)

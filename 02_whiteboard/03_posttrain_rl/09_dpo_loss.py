@@ -15,15 +15,15 @@ def compute_dpo_loss(
     ):
     # 策略模型相对于参考模型对好/坏回答的提升
     model_logratios = model_chosen_logprobs - model_rejected_logprobs
-    reference_logratios = reference_chosen_logprobs - reference_rejected_logprobs
+    reference_logratios = reference_chosen_logprobs.detach() - reference_rejected_logprobs.detach()
     logits = model_logratios - reference_logratios
 
     # DPO (Eq. 7 of https://arxiv.org/pdf/2305.18290.pdf)
     losses = -F.logsigmoid(beta * logits)
 
-    # Optional values to track progress during training
-    chosen_rewards = (model_chosen_logprobs - reference_chosen_logprobs).detach()
-    rejected_rewards = (model_rejected_logprobs - reference_rejected_logprobs).detach()
+    # Optional values to track progress during training (含 beta 缩放的隐式奖励)
+    chosen_rewards = beta * (model_chosen_logprobs - reference_chosen_logprobs).detach()
+    rejected_rewards = beta * (model_rejected_logprobs - reference_rejected_logprobs).detach()
 
     # .mean() to average over the samples in the batch
     return losses.mean(), chosen_rewards.mean(), rejected_rewards.mean()

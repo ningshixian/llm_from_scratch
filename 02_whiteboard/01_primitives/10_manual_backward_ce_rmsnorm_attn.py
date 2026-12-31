@@ -3,7 +3,7 @@
 
 覆盖高频考点：
 1. ReLU 门控反向: dx = dy * (x > 0)
-2. Softmax + CrossEntropy 融合梯度: dL/dz = (softmax(z) - one_hot(y)) / |V| (忽略 ignore_index)
+2. Softmax + CrossEntropy 融合梯度: dL/dz = (softmax(z) - one_hot(y)) / N_valid (忽略 ignore_index)
 3. RMSNorm 前向与反向: 归一化缩放 + 方差均值项耦合梯度
 4. Attention 反向链路 + torch.autograd.Function:
    O = P @ V -> dV = P^T @ dO, dP = dO @ V^T
@@ -80,7 +80,7 @@ def rmsnorm_forward_backward(
     y = x_hat * weight
 
     reduce_dims = tuple(range(x.ndim - 1))
-    dweight = (dout * x_hat).sum(dim=reduce_dims)
+    dweight = (dout * x_hat).sum(dim=reduce_dims) if reduce_dims else (dout * x_hat)
     dx_hat = dout * weight
     # 减去沿着归一化方向的投影分量
     dx = rms_inv * (dx_hat - x_hat * (dx_hat * x_hat).mean(dim=-1, keepdim=True))

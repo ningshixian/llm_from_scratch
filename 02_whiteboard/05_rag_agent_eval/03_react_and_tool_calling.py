@@ -42,21 +42,23 @@ class ToolRegistry:
 
 
 def parse_react_output(text: str) -> tuple[str, Any]:
-    """解析模型输出：命中 Final Answer 返回 ('final', answer)，命中 Action 返回 ('tool', (name, args))。"""
-    final_match = re.search(r"Final Answer:\s*(.+)$", text, flags=re.DOTALL)
+    """解析模型输出：命中 Action 返回 ('tool', (name, args))，命中 Final Answer 返回 ('final', answer)。"""
+    action_match = re.search(r"Action:\s*([\w.-]+)\s*\nAction Input:\s*", text)
+    if action_match:
+        tool_name = action_match.group(1).strip()
+        try:
+            # raw_decode 天然支持任意深度嵌套 JSON，避免 \{.*?\} 提前截断
+            args, _end = json.JSONDecoder().raw_decode(text[action_match.end():].lstrip())
+        except json.JSONDecodeError as exc:
+            return "parse_error", f"Invalid JSON in Action Input: {exc}"
+        if not isinstance(args, dict):
+            return "parse_error", "Action Input must be a JSON object."
+        return "tool", (tool_name, args)
+
+    final_match = re.search(r"^Final Answer:\s*(.+)$", text, flags=re.DOTALL | re.MULTILINE)
     if final_match:
         return "final", final_match.group(1).strip()
-
-    action_match = re.search(r"Action:\s*(\w+)\s*\nAction Input:\s*(\{.*?\})", text, flags=re.DOTALL)
-    if not action_match:
-        return "parse_error", "Format must include Action + JSON Action Input or Final Answer."
-
-    tool_name = action_match.group(1).strip()
-    try:
-        args = json.loads(action_match.group(2))
-    except json.JSONDecodeError as exc:
-        return "parse_error", f"Invalid JSON in Action Input: {exc}"
-    return "tool", (tool_name, args)
+    return "parse_error", "Format must include Action + JSON Action Input or Final Answer."
 
 
 def run_react_loop(

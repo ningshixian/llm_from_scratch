@@ -28,7 +28,7 @@ class SelfAttention(nn.Module):
 
         # 2. 计算注意力得分 (Scores)
         # (B, L, D) @ (B, D, L) -> (B, L, L)
-        scores = Q @ K.transpose(-2, -1) / (D ** 0.5)
+        scores = Q @ K.transpose(-2, -1) / (K.size(-1) ** 0.5)
 
         # ========== NEW：因果掩码 ============
         # scores.masked_fill_(self.mask == 0, -torch.inf)

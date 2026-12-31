@@ -5,7 +5,6 @@ torch.manual_seed(42)
 
 from typing import Optional
 from .norm import RMSNorm
-from .rope import _precompute_freqs_cis
 from .attention_with_rope_kvcache import GroupedQueryAttention
 from .ffn import LlamaMLP
 
@@ -37,18 +36,19 @@ class DecoderLayer(nn.Module):
         self.attention = GroupedQueryAttention(
             d_model=dim,
             num_heads=n_heads,
-            num_kv_heads=n_kv_heads
+            num_kv_heads=n_kv_heads if n_kv_heads is not None else n_heads,
+            max_seq_len=max_seq_len,
         )
-        self.feed_forward = LlamaMLP(dim, hidden_dim=4 * dim)
+        self.feed_forward = LlamaMLP(dim, hidden_dim=4 * dim, multiple_of=multiple_of)
         # 定义层的ID
         self.layer_id = layer_id
         self.attention_norm = RMSNorm(dim, eps=norm_eps)
         self.ffn_norm = RMSNorm(dim, eps=norm_eps)
 
     def forward(
-        self, x, freqs_cos, freqs_sin
+        self, x, start_pos: int = 0
     ) -> torch.Tensor:
-        attn_out, _ = self.attention(self.attention_norm(x), freqs_cos, freqs_sin)  # past_kv
+        attn_out, _ = self.attention(self.attention_norm(x), start_pos=start_pos)
         h = x + attn_out
 
         ffn_out = self.feed_forward(self.ffn_norm(h))
@@ -96,27 +96,18 @@ class LlamaTransformer(nn.Module):
         self.output = nn.Linear(dim, vocab_size, bias=False)
 
         # 将词嵌入层的权重与输出层的权重共享
-        self.tok_embeddings.weight = self.output.weight 
-
-        # 预计算相对位置嵌入的频率
-        freqs_cos, freqs_sin = _precompute_freqs_cis(self.max_seq_len, self.dim // self.n_heads)
-        print("预计算 cos 形状:", freqs_cos.shape)  # 必须是 torch.Size([64, 16])
-        self.register_buffer("freqs_cos", freqs_cos, persistent=False)
-        self.register_buffer("freqs_sin", freqs_sin, persistent=False)
+        self.tok_embeddings.weight = self.output.weight
 
         # 初始化最后一次前向传播的损失属性
         self.last_loss = None
 
-    def forward(self, tokens, targets=None) -> torch.Tensor:
-        _bsz, seqlen = tokens.shape
+    def forward(self, tokens, targets=None, start_pos: int = 0) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        _bsz, _seqlen = tokens.shape
         h = self.tok_embeddings(tokens)
-        # 获取相对位置嵌入的频率
-        freqs_cos = self.freqs_cos[:seqlen]
-        freqs_sin = self.freqs_sin[:seqlen]
 
-        # 通过Decoder层
+        # 通过Decoder层（RoPE 在 GQA 内部按 start_pos 计算）
         for layer in self.layers:
-            h = layer(h, freqs_cos, freqs_sin)
+            h = layer(h, start_pos=start_pos)
         # 通过归一化层
         h = self.norm(h)
 
@@ -141,10 +132,10 @@ class LlamaTransformer(nn.Module):
         index = idx.shape[1]
         for _ in range(max_new_tokens):
             # 如果序列上下文过长，截断它到最大长度
-            idx_cond = idx if idx.size(1) <= self.args.max_seq_len else idx[:, -self.args.max_seq_len:]
+            idx_cond = idx if idx.size(1) <= self.max_seq_len else idx[:, -self.max_seq_len:]
             
             # 前向传播获取序列中最后一个位置的 logits
-            logits = self(idx_cond).logits
+            logits, _ = self(idx_cond)
             logits = logits[:, -1, :] # 只保留最后一个时间步的输出
             
             if temperature == 0.0:
@@ -160,7 +151,7 @@ class LlamaTransformer(nn.Module):
                 idx_next = torch.multinomial(probs, num_samples=1)
             
 
-            if idx_next == stop_id:
+            if stop_id is not None and (idx_next == stop_id).all():
                 break
 
             # 将采样的索引添加到序列中并继续
@@ -187,7 +178,7 @@ def main() -> None:
     tokens = torch.randint(0, 1000, (batch_size, seq_len))
     logits, _ = model(tokens)  # , start_pos=0
 
-    # 期望: [batch_size, seq_len, vocab_size]
+    # 期望: 推理仅输出最后一个时间步 [batch_size, 1, vocab_size]
     print("logits shape:", tuple(logits.shape))
 
 

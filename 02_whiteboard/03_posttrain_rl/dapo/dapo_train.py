@@ -154,6 +154,7 @@ class GRPOTrainer:
             prompt_ids = inputs['input_ids']
             with torch.no_grad():
                 prompt_response_ids = self.model.generate(**inputs.to(self.args.device), 
+                                    do_sample=True,
                                     max_new_tokens = self.args.max_generate_length,
                                     temperature=0.9,
                                     top_p = 1,
@@ -166,7 +167,10 @@ class GRPOTrainer:
           
             attention_mask = (prompt_response_ids.ne(self.tokenizer.pad_token_id)).to(dtype=torch.long)
             response_ids = prompt_response_ids[:, prompt_ids.size(1):]
-            action_mask = (response_ids.ne(self.tokenizer.eos_token_id) & response_ids.ne(self.tokenizer.pad_token_id)).to(dtype=torch.long)
+            # 保留首个 <eos> 以学习停止生成，仅屏蔽首个 <eos> 之后的 pad
+            is_eos = response_ids.eq(self.tokenizer.eos_token_id)
+            eos_cumsum = is_eos.cumsum(dim=-1)
+            action_mask = ((eos_cumsum == 0) | (is_eos & (eos_cumsum == 1))).to(dtype=torch.long)
         
 
             # 存储的是一个group的数据
@@ -244,12 +248,10 @@ class GRPOTrainer:
                 mean_group_rewards = rewards.mean()
                 std_group_rewards = rewards.std()
                 
-                # GRPO的优势是句子粒度的，而非token粒度的
-                advantages = (rewards - mean_group_rewards) / (std_group_rewards + 1e-8) # shape: [num_generations]
-                # 统计优势中非零元素的数量，如果为0，则说明该组中的优势全为0，舍弃该组数据(对更新模型没有用)
-                nonzero_num = advantages.count_nonzero().item()
-                if nonzero_num == 0:
+                # 过滤组内奖励零方差组（避免 float32 舍入误差被 1e-8 放大成噪声）
+                if std_group_rewards.item() <= 1e-6:
                     continue
+                advantages = (rewards - mean_group_rewards) / (std_group_rewards + 1e-8) # shape: [num_generations]
                 
                 batch_advantages.append(advantages)
                 
@@ -319,7 +321,7 @@ class GRPOTrainer:
         
         per_token_loss = per_token_loss.view(-1, self.args.num_generations, num_actions) #  shape: [batch_size, num_generations, num_actions]
         action_mask = action_mask.view(-1, self.args.num_generations, num_actions)
-        loss = per_token_loss.sum(-1).sum(-1) / action_mask.sum(-1).sum(-1) # shape: [batch_size]
+        loss = per_token_loss.sum(-1).sum(-1) / action_mask.sum(-1).sum(-1).clamp_min(1.0) # shape: [batch_size]
         loss = loss.mean()
         
         return loss

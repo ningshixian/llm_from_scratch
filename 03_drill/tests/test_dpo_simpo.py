@@ -14,6 +14,9 @@ def test_dpo_loss_exact_formula():
     loss, cr, rr_out = mod.compute_dpo_loss(c, r, rc, rr, beta=0.1)
     expected = -F.logsigmoid(0.1 * ((c - r) - (rc - rr))).mean()
     assert torch.allclose(loss, expected, atol=1e-6)
+    assert not cr.requires_grad and not rr_out.requires_grad
+    assert torch.allclose(cr, 0.1 * (c - rc).mean().detach(), atol=1e-6)
+    assert torch.allclose(rr_out, 0.1 * (r - rr).mean().detach(), atol=1e-6)
     loss.backward()
     assert c.grad is not None and (c.grad < 0).all()
     assert r.grad is not None and (r.grad > 0).all()

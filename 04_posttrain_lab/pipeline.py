@@ -68,7 +68,8 @@ def run_pretrain(
     docs: list[tuple[list[int], list[int]]] = []
     for it in items:
         ids = tok.encode(f"Math note: {it.prompt} -> {it.think_trace}. Result is {it.gold}.<|im_end|>\n")
-        docs.append((ids, [1] * len(ids)))
+        # 首 token mask 置 0，防止 4D packing 时上一篇文档末尾预测下一篇文档首 token 造成跨文档 CE 泄漏
+        docs.append((ids, [0] + [1] * (len(ids) - 1)))
 
     packed_x, packed_m, packed_pos, packed_doc = pack_sft_with_positions(
         docs, context_length=model.cfg.context_length, pad_id=tok.pad_id
@@ -195,7 +196,9 @@ def run_preference_alignment(
         rx, rm, _ = pad_sequences([p[2] for p in batch], pad_id=tok.pad_id, device=device, masks=[p[3] for p in batch], max_len=max_len)
 
         pi_c, c_len = sequence_logprobs(model, cx, cm)
+        aux_c = model.moe_aux_loss()
         pi_r, r_len = sequence_logprobs(model, rx, rm)
+        aux_r = model.moe_aux_loss()
 
         if needs_ref:
             assert ref_model is not None
@@ -218,7 +221,7 @@ def run_preference_alignment(
         else:
             raise ValueError(f"Unknown pref_algo: {algo}")
 
-        loss = loss + 0.1 * model.moe_aux_loss()
+        loss = loss + 0.05 * (aux_c + aux_r)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)

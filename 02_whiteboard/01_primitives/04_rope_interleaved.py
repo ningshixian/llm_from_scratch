@@ -27,7 +27,7 @@ def _precompute_freqs_cis(seq_len, dim, device=None):
     return cos, sin
 
 def apply_rotary_emb(x, cos, sin):
-    """将 Q/K 成对实数维转换为复数表示
+    """对 Q/K 成对实数维执行二维旋转（等价于复数乘法的实数展开）
     x: (B,T,H,D) 
     cos: (T, D/2)
     """
@@ -44,8 +44,8 @@ def apply_rotary_emb(x, cos, sin):
     x_rot_2 = x1 * sin + x2 * cos
 
     # 使用 stack 和 flatten/reshape 来高效地交错合并
-    # 1. 堆叠: [batch_size, num_heads, seq_len, head_dim / 2, 2]
-    # 2. 展平: [batch_size, num_heads, seq_len, head_dim]        
+    # 1. 堆叠: [batch_size, seq_len, num_heads, head_dim / 2, 2]
+    # 2. 展平: [batch_size, seq_len, num_heads, head_dim]        
     x_out = torch.stack([x_rot_1, x_rot_2], dim=-1)
     x_out = x_out.flatten(-2)
     

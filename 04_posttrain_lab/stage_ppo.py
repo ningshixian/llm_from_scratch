@@ -53,11 +53,16 @@ def train_reward_model(
     max_len = min(sft_model.cfg.context_length, max(max(len(p[0]), len(p[2])) for p in train_pairs))
     opt = torch.optim.AdamW(rm.parameters(), lr=lr, weight_decay=0.01)
 
+    def _strip_trailing_nl(ids: list[int]) -> list[int]:
+        nl_id = tok.encode("\n")[0]
+        return ids[:-1] if len(ids) > 1 and ids[-1] == nl_id else ids
+
     rm.train()
     for step in range(1, steps + 1):
         batch = random.choices(train_pairs, k=batch_size)
-        cx, _, clens = pad_sequences([b[0] for b in batch], pad_id=tok.pad_id, device=device, max_len=max_len)
-        rx, _, rlens = pad_sequences([b[2] for b in batch], pad_id=tok.pad_id, device=device, max_len=max_len)
+        # 去掉 encode_chat 末尾 '\n'，使 RM 打分位置与 PPO rollout 的 '<|im_end|>' 严格对齐
+        cx, _, clens = pad_sequences([_strip_trailing_nl(b[0]) for b in batch], pad_id=tok.pad_id, device=device, max_len=max_len)
+        rx, _, rlens = pad_sequences([_strip_trailing_nl(b[2]) for b in batch], pad_id=tok.pad_id, device=device, max_len=max_len)
         rc = rm(cx, clens)
         rr = rm(rx, rlens)
         loss = bradley_terry_loss(rc, rr)
@@ -71,8 +76,8 @@ def train_reward_model(
             train_acc = (rc > rr).float().mean().item()
             with torch.no_grad():
                 rm.eval()
-                ecx, _, ecl = pad_sequences([b[0] for b in eval_pairs], pad_id=tok.pad_id, device=device, max_len=max_len)
-                erx, _, erl = pad_sequences([b[2] for b in eval_pairs], pad_id=tok.pad_id, device=device, max_len=max_len)
+                ecx, _, ecl = pad_sequences([_strip_trailing_nl(b[0]) for b in eval_pairs], pad_id=tok.pad_id, device=device, max_len=max_len)
+                erx, _, erl = pad_sequences([_strip_trailing_nl(b[2]) for b in eval_pairs], pad_id=tok.pad_id, device=device, max_len=max_len)
                 val_acc = (rm(ecx, ecl) > rm(erx, erl)).float().mean().item()
                 rm.train()
             print(f"  step {step:3d}/{steps} | bt_loss={loss.item():.4f} | train_acc={train_acc:.2f} | val_acc={val_acc:.2f}")
@@ -95,6 +100,8 @@ def run_ppo(
     lr: float = 4e-5,
 ) -> ModernLLM:
     print(f"\n[PPO] reward_source={reward_source} | iters={iterations}, B={batch_prompts}, ppo_epochs={ppo_epochs}")
+    if rm is not None:
+        rm.eval()
     ref_model = copy.deepcopy(sft_model).to(device).eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)

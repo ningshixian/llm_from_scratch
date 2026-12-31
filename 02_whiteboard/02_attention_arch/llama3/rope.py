@@ -5,7 +5,7 @@ import torch.nn.functional as F
 """
 RoPE 的做法不是给 token 额外加一个位置向量，而是把位置信息写进查询（Query，Q）和键（Key，K）的旋转里，让注意力点积感知相对距离。
 
-RoPE 只作用在 Q 和 K 上，对偶数-奇数维做二维旋转
+RoPE 只作用在 Q 和 K 上，本实现采用 HF/LLaMA split-half 前后半维配对 (x_i, x_{i+d/2})
 (x1, x2) → (x1*cos - x2*sin, x1*sin + x2*cos)
 
 RoPE 高效工程实现
@@ -37,7 +37,7 @@ class RotaryEmbedding(nn.Module):
 
     def forward(self, x: torch.Tensor, start_pos: int, seq_len: int) -> torch.Tensor:
         # x: [B, n_heads, seq_len, head_dim]
-        # 扩展 cos, sin 维度以适配广播: (1, seq_len, 1, head_dim)
+        # 扩展 cos, sin 维度以适配广播: (1, 1, seq_len, head_dim)
         cos = self.cos_cached[start_pos : start_pos + seq_len, :].unsqueeze(0).unsqueeze(1)
         sin = self.sin_cached[start_pos : start_pos + seq_len, :].unsqueeze(0).unsqueeze(1)
         return (x * cos) + (self._rotate_half(x) * sin)

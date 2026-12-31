@@ -76,36 +76,38 @@ class GroupedQueryAttention(nn.Module):
         
         # =========施加 RoPE 旋转位置编码（只作用 Q/K）
         
-        # =========使用KV缓存
+        # =========使用KV缓存（必须在 repeat_interleave 之前保存，只缓存 H_kv 头！）
         # GQA 让 KV Cache 缩小到 H_kv/H，提升吞吐量
         if past_key_value is not None:
             past_k, past_v = past_key_value
             k = torch.cat([past_k, k], dim=2)  # 在序列维度 T 上拼接: (B, H_kv, T_past + T_q, d_k)
             v = torch.cat([past_v, v], dim=2)
+        present_kv = (k, v)
 
         # =========GQA：扩展 KV 到 Q 的头数 (H_kv -> H_q)
-        # [B, H_kv, T, d_k] → [B, n_heads, T, d_k]
+        # [B, H_kv, S, d_k] → [B, n_heads, S, d_k]
         k = torch.repeat_interleave(k, repeats=self.repetitions, dim=1)
         v = torch.repeat_interleave(v, repeats=self.repetitions, dim=1)
 
         # 3 缩放点积计算（与 MHA 相同）
-        # (B, H_q, T, d_k) @ (B, H_q, d_k, T) -> (B, H_q, T, T)
+        # (B, H_q, T, d_k) @ (B, H_q, d_k, S) -> (B, H_q, T, S)
         scores = (q @ k.transpose(-2, -1)) / (self.d_k ** 0.5) 
         
-        # 因果掩码处理
-        # 仅在 Prefill 阶段且输入长度大于 1 时需要添加因果下三角 Mask
+        # 因果掩码处理（兼容 Prefill S==T 及带 cache 的 Chunked Prefill S>T）
         if T > 1:
-            scores.masked_fill_(self.mask.bool()[:T, :T], -torch.inf)
+            S = k.size(2)
+            causal = torch.triu(torch.ones(T, S, dtype=torch.bool, device=x.device), diagonal=S - T + 1)
+            scores.masked_fill_(causal, -torch.inf)
         
         attn = F.softmax(scores, dim=-1)
         context = attn @ v
-        # (B, H_q, T, T) @ (B, H_q, T, d_k) -> (B, H_q, T, d_k)
+        # (B, H_q, T, S) @ (B, H_q, S, d_k) -> (B, H_q, T, d_k)
 
         # 合并 heads
         context = context.transpose(1, 2).contiguous().view(B, T, -1)
         output = self.wo(context)
         
-        return output, (k, v)  # 返回 KV Cache 以便下次调用
+        return output, present_kv  # 返回未扩展的 H_kv 缓存以便下次调用
 
 
 if __name__ == "__main__":

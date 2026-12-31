@@ -64,21 +64,22 @@ class RMSNorm(nn.Module):
         return self.gamma * rms
 
 
-x = torch.tensor([[1.0, 2.0, 3.0], [3.0, 4.0, 5.0]])
-gamma = torch.ones(3)
-beta = torch.zeros(3)
-print('BatchNorm 输出：')
-y, mean, var = batch_norm(x, gamma, beta)
-print(y)
-print('LayerNorm 输出：')
-print(layer_norm_last_dim(x, gamma, beta))
+if __name__ == "__main__":
+    x = torch.tensor([[1.0, 2.0, 3.0], [3.0, 4.0, 5.0]])
+    gamma = torch.ones(3)
+    beta = torch.zeros(3)
+    # print('BatchNorm 输出：')
+    # y, mean, var = batch_norm(x, gamma, beta)
+    # print(y)
+    print('LayerNorm 输出：')
+    print(layer_norm_last_dim(x, gamma, beta))
 
 
-x = torch.tensor([[1.0, 2.0, 3.0], [-2.0, 0.0, 2.0]])
-weight = torch.ones(3)
-layer_output = layer_norm_last_dim(x, weight, torch.zeros(3), eps=1e-6)
-rms_output = rms_norm_last_dim(x, weight, eps=1e-6)
+    x = torch.tensor([[1.0, 2.0, 3.0], [-2.0, 0.0, 2.0]])
+    weight = torch.ones(3)
+    layer_output = layer_norm_last_dim(x, weight, torch.zeros(3), eps=1e-6)
+    rms_output = rms_norm_last_dim(x, weight, eps=1e-6)
 
-print('LayerNorm row mean:', layer_output.mean(dim=-1).tolist())
-print('RMSNorm row mean:', rms_output.mean(dim=-1).tolist())
-print('RMSNorm row RMS:', rms_output.pow(2).mean(dim=-1).sqrt().tolist())
+    print('LayerNorm row mean:', layer_output.mean(dim=-1).tolist())
+    print('RMSNorm row mean:', rms_output.mean(dim=-1).tolist())
+    print('RMSNorm row RMS:', rms_output.pow(2).mean(dim=-1).sqrt().tolist())

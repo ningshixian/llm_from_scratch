@@ -50,33 +50,45 @@ def _decompose_two_digit_sub(hi: int, lo: int) -> str:
 def build_curriculum_dataset(n_per_level: int = 200, seed: int = 42) -> dict[int, list[TaskItem]]:
     """
     3-level reasoning curriculum:
-    - Level 1: 1-digit add/sub (warm-up so small models get non-zero group variance)
+    - Level 1: 1-digit add/sub (warm-up; unique space has 126 prompts, sampled without replacement first)
     - Level 2: 2-digit add/sub with place-value CoT decomposition
     - Level 3: 2-step arithmetic (a + b - c)
     """
     rng = random.Random(seed)
     levels: dict[int, list[TaskItem]] = {1: [], 2: [], 3: []}
 
-    for _ in range(n_per_level):
-        a, b = rng.randint(1, 9), rng.randint(1, 9)
-        if rng.random() < 0.5:
-            levels[1].append(TaskItem(f"Compute: {a} + {b}", a + b, f"{a} + {b} = {a + b}", level=1))
-        else:
-            hi, lo = max(a, b), min(a, b)
-            levels[1].append(TaskItem(f"Compute: {hi} - {lo}", hi - lo, f"{hi} - {lo} = {hi - lo}", level=1))
+    # Level 1 full unique pool (9*9 adds + 45 subs = 126 distinct prompts) to avoid train/eval leakage
+    l1_pool: list[TaskItem] = []
+    for a in range(1, 10):
+        for b in range(1, 10):
+            l1_pool.append(TaskItem(f"Compute: {a} + {b}", a + b, f"{a} + {b} = {a + b}", level=1))
+            if a >= b:
+                l1_pool.append(TaskItem(f"Compute: {a} - {b}", a - b, f"{a} - {b} = {a - b}", level=1))
+    rng.shuffle(l1_pool)
+    levels[1] = l1_pool[:n_per_level]
 
+    seen_l2: set[str] = set()
+    while len(levels[2]) < n_per_level:
         a2, b2 = rng.randint(10, 99), rng.randint(10, 99)
         if rng.random() < 0.5:
-            levels[2].append(TaskItem(f"Compute: {a2} + {b2}", a2 + b2, _decompose_two_digit_add(a2, b2), level=2))
+            it = TaskItem(f"Compute: {a2} + {b2}", a2 + b2, _decompose_two_digit_add(a2, b2), level=2)
         else:
             hi2, lo2 = max(a2, b2), min(a2, b2)
-            levels[2].append(TaskItem(f"Compute: {hi2} - {lo2}", hi2 - lo2, _decompose_two_digit_sub(hi2, lo2), level=2))
+            it = TaskItem(f"Compute: {hi2} - {lo2}", hi2 - lo2, _decompose_two_digit_sub(hi2, lo2), level=2)
+        if it.prompt not in seen_l2:
+            seen_l2.add(it.prompt)
+            levels[2].append(it)
 
+    seen_l3: set[str] = set()
+    while len(levels[3]) < n_per_level:
         x, y, z = rng.randint(10, 49), rng.randint(10, 49), rng.randint(1, 20)
         mid = x + y
         ans = mid - z
         trace = f"{x} + {y} = {mid}; {mid} - {z} = {ans}"
-        levels[3].append(TaskItem(f"Compute: {x} + {y} - {z}", ans, trace, level=3))
+        it = TaskItem(f"Compute: {x} + {y} - {z}", ans, trace, level=3)
+        if it.prompt not in seen_l3:
+            seen_l3.add(it.prompt)
+            levels[3].append(it)
 
     return levels
 
@@ -90,11 +102,15 @@ def build_curriculum_splits(
     Canonical leakage-free train/eval split across all 3 difficulty levels.
     Every stage (Pretrain, SFT, Preference, RM/PPO, Distill, Agent RL, Eval) shares this split.
     """
-    assert 0 < eval_per_level < n_per_level
+    assert eval_per_level > 0
     levels = build_curriculum_dataset(n_per_level=n_per_level, seed=seed)
-    cut = n_per_level - eval_per_level
-    train_by_level = {lvl: items[:cut] for lvl, items in levels.items()}
-    eval_by_level = {lvl: items[cut:] for lvl, items in levels.items()}
+    train_by_level: dict[int, list[TaskItem]] = {}
+    eval_by_level: dict[int, list[TaskItem]] = {}
+    for lvl, items in levels.items():
+        assert eval_per_level < len(items), f"eval_per_level={eval_per_level} >= unique pool {len(items)} for L{lvl}"
+        cut = len(items) - eval_per_level
+        train_by_level[lvl] = items[:cut]
+        eval_by_level[lvl] = items[cut:]
     return train_by_level, eval_by_level
 
 

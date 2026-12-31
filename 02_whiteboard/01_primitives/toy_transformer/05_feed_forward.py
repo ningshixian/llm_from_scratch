@@ -4,7 +4,7 @@ import torch.nn.functional as F
 
 
 class FeedForward(nn.Module):
-    def __init__(self, dim, hidden_dim):
+    def __init__(self, dim, hidden_dim=None):
         super().__init__()
         if hidden_dim is None:
             hidden_dim = 4 * dim    # 通常 FFN 的隐藏层维度是输入维度的 4 倍

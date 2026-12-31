@@ -99,7 +99,11 @@ def main() -> None:
             model, tok, history, device, think,
             args.max_new_tokens, args.temperature, args.top_k, args.top_p, args.min_p, args.greedy,
         )
-        history.append({"role": "assistant", "content": reply.removesuffix("<|im_end|>")})
+        prefix = "<think>" if think else "<think></think>"
+        clean_reply = reply.removesuffix("<|im_end|>")
+        if not clean_reply.lstrip().startswith("<think>"):
+            clean_reply = f"{prefix}{clean_reply}"
+        history.append({"role": "assistant", "content": clean_reply})
         print(f"Assistant> {reply}")
 
 

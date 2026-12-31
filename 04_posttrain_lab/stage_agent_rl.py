@@ -209,10 +209,11 @@ def run_agent_rl(
     prompts_per_iter: int = 4,
     group_size: int = 4,
     rollout_temp: float = 0.85,
+    mu_iterations: int = 2,
     lr: float = 4e-5,
 ) -> ModernLLM:
     algo = "CISPO" if use_cispo else "GRPO"
-    print(f"\n[Agentic RL ({algo})] iters={iterations}, G={group_size}, T={rollout_temp}")
+    print(f"\n[Agentic RL ({algo})] iters={iterations}, G={group_size}, mu={mu_iterations}, T={rollout_temp}")
     ref_model = copy.deepcopy(model).to(device).eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
@@ -220,9 +221,9 @@ def run_agent_rl(
 
     for it in range(1, iterations + 1):
         batch_items = random.choices(items, k=prompts_per_iter)
-        opt.zero_grad(set_to_none=True)
         tot_rew, tot_tool, tot_correct = 0.0, 0.0, 0.0
         n_samp = prompts_per_iter * group_size
+        active_groups: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
 
         for item in batch_items:
             trajs = [multi_turn_rollout(model, tok, item, device=device, temperature=rollout_temp) for _ in range(group_size)]
@@ -250,17 +251,22 @@ def run_agent_rl(
             with torch.no_grad():
                 old_logp, resp_mask = compute_token_logprobs(model, seqs, full_mask, temperature=rollout_temp)
                 ref_logp, _ = compute_token_logprobs(ref_model, seqs, full_mask, temperature=rollout_temp)
+            active_groups.append((seqs, full_mask, old_logp, ref_logp, adv))
 
-            model.train()
-            new_logp, tok_ent, _ = compute_token_logprobs_and_entropy(model, seqs, full_mask, temperature=rollout_temp)
-            loss, _ = grpo_loss(
-                new_logp, old_logp, ref_logp, adv, resp_mask,
-                clip=0.2, clip_high=0.28, kl_coef=0.02, use_cispo=use_cispo, entropy=tok_ent,
-            )
-            (loss / prompts_per_iter).backward()
-
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
+        if active_groups:
+            valid_cnt = len(active_groups)
+            for _ in range(mu_iterations):
+                opt.zero_grad(set_to_none=True)
+                model.train()
+                for seqs, full_mask, old_logp, ref_logp, adv in active_groups:
+                    new_logp, tok_ent, resp_mask = compute_token_logprobs_and_entropy(model, seqs, full_mask, temperature=rollout_temp)
+                    loss, _ = grpo_loss(
+                        new_logp, old_logp, ref_logp, adv, resp_mask,
+                        clip=0.2, clip_high=0.28, kl_coef=0.02, use_cispo=use_cispo, entropy=tok_ent,
+                    )
+                    (loss / valid_cnt).backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
 
         if it % 5 == 0 or it == iterations:
             print(

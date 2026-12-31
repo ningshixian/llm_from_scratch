@@ -40,12 +40,13 @@ class MultiHeadAttention(nn.Module):
     def forward(self, q, k, v):
         # x 维度: [Batch Size, num_tokens, d_model]
         B, T, D = q.shape
+        T_k = k.size(1)
 
         # 1. 线性变换得到 QKV，并拆分为多头
         # 维度变化: (B, T, D) -> (B, T, H, d_k)
         q = self.W_q(q).view(B, T, self.num_heads, self.d_k)
-        k = self.W_k(k).view(B, T, self.num_heads, self.d_k)
-        v = self.W_v(v).view(B, T, self.num_heads, self.d_k)
+        k = self.W_k(k).view(B, T_k, self.num_heads, self.d_k)
+        v = self.W_v(v).view(B, T_k, self.num_heads, self.d_k)
 
         # 2. 转置以便后面注意力矩阵乘法
         # 维度变化: (B, T, H, d_k) -> (B, H, T, d_k)
@@ -90,8 +91,8 @@ class LayerNorm(nn.Module):
     def forward(self, x):
         # 在统计每个样本所有维度的值，求均值和方差
         mean = x.mean(-1, keepdim=True)
-        std = x.std(-1, keepdim=True)
-        out_mean_var = (x - mean) / (std + self.eps)
+        var = x.var(-1, keepdim=True, unbiased=False)
+        out_mean_var = (x - mean) / torch.sqrt(var + self.eps)
         out = self.gamma * out_mean_var + self.beta # feature level
         return out
 
@@ -127,8 +128,8 @@ class EncoderBlock(nn.Module):
         x 维度: (batch_size, seq_len, dim)
         """
         # 1. Self-Attention
-        x = self.attention_norm(x)
-        h = x + self.attention(x, x, x)         # Pre-Normalization
+        norm_x = self.attention_norm(x)
+        h = x + self.attention(norm_x, norm_x, norm_x)  # Pre-Normalization
         # 2. FFN
         out = h + self.ffn(self.ffn_norm(h))    # Pre-Normalization
         return out
@@ -254,20 +255,29 @@ class Transformer(nn.Module):
         # 最后的线性层，输入是 n_embd，输出是词表大小
         self.lm_head = nn.Linear(args.n_embd, args.vocab_size, bias=False)
 
-    def forward(self, src_idx, target_idx=None):
+    def forward(self, src_idx, target_idx=None, tgt_idx=None):
         """
-            src_idx: (batch size, sequence length, 1)
-            target_idx 为目标序列，用于计算 loss
+        src_idx: (batch size, sequence length)
+        target_idx: 自回归标签（用于计算 loss）
+        tgt_idx: 若提供则为 Seq2Seq Encoder-Decoder 模式；否则走 Decoder-only（避免双向 Encoder 泄露未来 token）
         """
         # Apply embedding and positional encoding
-        # -> (batch size, sequence length, n_embd)
         tok_emb = self.transformer.wte(src_idx)
         pos_emb = self.transformer.wpe(tok_emb)
         x = self.transformer.drop(pos_emb)
 
-        # Prefill
-        enc_out = self.transformer.encoder(x)
-        x = self.transformer.decoder(x, enc_out)
+        if tgt_idx is not None:
+            # Seq2Seq Encoder-Decoder 模式
+            enc_out = self.transformer.encoder(x)
+            tgt_emb = self.transformer.drop(self.transformer.wpe(self.transformer.wte(tgt_idx)))
+            x = self.transformer.decoder(tgt_emb, enc_out)
+        else:
+            # Decoder-only Causal LM 模式：仅执行 masked self-attention + FFN，防止未来信息泄露
+            for layer in self.transformer.decoder.layers:
+                norm_x = layer.ln1(x)
+                x = x + layer.mask_attention(norm_x, norm_x, norm_x)
+                x = x + layer.ffn(layer.ln3(x))
+            x = self.transformer.decoder.norm(x)
 
         if target_idx is not None:
             # 训练阶段，如果我们给了 targets，就计算 loss
